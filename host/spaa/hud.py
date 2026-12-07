@@ -779,6 +779,18 @@ class SpaaHud:
         self._tower_icon(p, hx, cy - 2 * s, blue if hb else dim)
         self._hp_bar(p, hx - 15 * s, 58 * s, 30 * s, hb, 4, blue)
 
+        # ── 右上角：本机 IP（IP 漂移时手机要重扫码，必须一眼可见）──
+        ip = str(self.state.get("local_ip") or "")
+        if ip:
+            p.setFont(self._font(10, False, True))
+            p.setPen(QColor(150, 168, 178, 210))
+            p.drawText(QRectF(self.W - 190 * s, 8 * s, 176 * s, 16 * s),
+                       int(Qt.AlignRight | Qt.AlignVCenter), f"本机 {ip}")
+            if self.state.get("ip_notice"):
+                p.setPen(self.c_crit)
+                p.drawText(QRectF(self.W - 190 * s, 24 * s, 176 * s, 16 * s),
+                           int(Qt.AlignRight | Qt.AlignVCenter), "IP 已变 · 按0重扫码")
+
     # ═══════════════════════ 底部：武器栏 ═══════════════════════
 
     WEAPONS = [

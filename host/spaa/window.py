@@ -19,6 +19,7 @@ from PyQt5.QtGui import QColor, QImage, QPainter
 from PyQt5.QtWidgets import QDialog, QMainWindow, QOpenGLWidget
 
 from netstack import ipcfg, pairing
+from netstack.ipwatch import IpWatcher
 
 from . import config as cfgmod
 from .decoder import VideoDecoder
@@ -156,7 +157,7 @@ class SpaaView(QOpenGLWidget):
 
 class MainWindow(QMainWindow):
 
-    APP_VERSION = "0.9.2"   # 与手机 APK / CHANGELOG 保持一致，联调时一眼确认版本
+    APP_VERSION = "0.9.3"   # 上位机版本（本次仅改上位机，APK 仍 0.9.2）
 
     def __init__(self, cfg: dict | None = None):
         super().__init__()
@@ -194,6 +195,12 @@ class MainWindow(QMainWindow):
         self._aim_mode = "aim_manual"
         self._gear = False
 
+        # IP 漂移监视：WiFi 重连 / VPN(Watt Toolkit、Radmin) 抢占默认路由后，
+        # 手机还在往旧 IP 发 UDP → 数据流静默中断。变化立刻弹提示重扫码。
+        self.ipwatch = IpWatcher()
+        self.ipwatch.start()
+        self._ip_notice = ""
+
         self.rx.start()
         self.dec.start()
         self.aux.start()
@@ -206,6 +213,12 @@ class MainWindow(QMainWindow):
     # ─────────── 主循环 ───────────
 
     def _tick(self) -> None:
+        # IP 漂移 → 立刻提示（手机需重新扫码，否则继续往旧 IP 发）
+        changed, new_ip = self.ipwatch.poll()
+        if changed:
+            self._ip_notice = new_ip
+            self._toast("IP 已变更", f"电脑现在是 {new_ip}，请按 0 重新扫码", "warn")
+
         self.dec.maybe_fallback()
         frame, seq = self.dec.latest()
         if seq != self._last_seq and frame:
@@ -247,6 +260,8 @@ class MainWindow(QMainWindow):
 
         state = {
             "frame_ready": frame_ready,
+            "local_ip": self.ipwatch.ip,
+            "ip_notice": bool(self._ip_notice),
             "vrect": self.view.video_rect(),
             "stats_video": self.rx.snapshot(),
             "stats_dec": self.dec.stats(),
@@ -447,6 +462,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e) -> None:
         self.timer.stop()
+        self.ipwatch.stop()
         self.rx.stop()
         self.dec.stop()
         self.aux.stop()
