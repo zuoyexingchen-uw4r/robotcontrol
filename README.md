@@ -159,8 +159,9 @@ kotlinc $APP2/laser/LaserProtocol.kt $APP2/laser/LaserStreamFramer.kt \
 java -jar st_laser.jar                     # 期望 16/16
 ```
 
-> 上位机 Python 侧：`cd host && python -m netstack.selftest`（38 项）、
-> `python -m spaa.selftest`（90 项）。
+> 上位机 Python 侧（两种写法等价，两个包的 `__init__.py` 会把 `host/` 挂到 sys.path）：
+> 仓库根 `python -m host.netstack.selftest`（38 项）、`python -m host.spaa.selftest`（90 项）；
+> 或 `cd host && python -m netstack.selftest` / `python -m spaa.selftest`。
 
 > Windows 控制台是 GBK：`java -jar xx.jar > out.txt 2>&1 && iconv -f GBK -t UTF-8 out.txt`
 
