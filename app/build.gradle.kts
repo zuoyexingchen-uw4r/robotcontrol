@@ -86,12 +86,13 @@ android {
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
     }
 
-    // 这里不再整块关掉 lint。历史上的豁免是给 AGP 8.7.3 的 lint + K2 前端在
-    // bridge/DataBridge.kt 上的 KaCallableMemberCall 断言失败开的（那个文件已随
-    // bridge/ 模块一起删除）。若之后仍有**单条**误报，只按规则号精准禁用，例如：
-    //   lint { disable += "MutableLiveDataMutation" }
-    // 不要恢复 checkReleaseBuilds=false / abortOnError=false，那会让真实问题
-    // 一路静默到上机。
+    // 不整块关 lint（老的 checkReleaseBuilds=false / abortOnError=false 已删），
+    // 也不逐条 disable 规则：AGP 8.7.3 自带的 lint 31.7.x 与 Kotlin 2.2 的 K2 ABI 不兼容
+    // （KaCallableMemberCall 由 class 变 interface），会让 Compose/lifecycle 的一串
+    // UAST 检测器连环抛 IncompatibleClassChangeError。逐条 disable 等于把整个 Compose
+    // lint 关掉，所以改成在 gradle.properties 用官方
+    // `android.experimental.lint.version=31.9.2` 换用已适配 K2 的 lint，规则全部保留。
+    // 若将来 AGP 升级到自带兼容 lint 的版本，删掉 gradle.properties 里那行即可。
 }
 
 dependencies {

@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import com.hoho.android.usbserial.driver.CdcAcmSerialDriver
 import com.hoho.android.usbserial.driver.Ch34xSerialDriver
 import com.hoho.android.usbserial.driver.ProbeTable
@@ -118,7 +119,12 @@ class UsbSerialTransport(
                 Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
                 flags,
             )
-            context.registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION))
+            // Android 14+：动态注册接收器必须显式声明导出标志，否则抛 SecurityException。
+            // USB 授权广播由系统以 PendingIntent 发到本 App（Intent 已 setPackage），NOT_EXPORTED。
+            ContextCompat.registerReceiver(
+                context, permissionReceiver, IntentFilter(ACTION_USB_PERMISSION),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
             usbManager.requestPermission(device, pi)
             // 等授权（最多 15s）
             val deadline = System.currentTimeMillis() + 15_000

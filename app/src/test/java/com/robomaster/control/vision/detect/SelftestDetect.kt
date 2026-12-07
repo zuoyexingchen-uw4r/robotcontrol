@@ -1,3 +1,5 @@
+package com.robomaster.control.vision.detect
+
 import com.robomaster.control.vision.detect.Components
 import com.robomaster.control.vision.detect.Hsv
 import com.robomaster.control.vision.detect.MinAreaRect

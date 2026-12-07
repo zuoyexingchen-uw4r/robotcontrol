@@ -1,3 +1,5 @@
+package com.robomaster.control.vision.preprocess
+
 import com.robomaster.control.vision.preprocess.Deblur
 import com.robomaster.control.vision.preprocess.Smoothing
 import com.robomaster.control.vision.preprocess.Deglare

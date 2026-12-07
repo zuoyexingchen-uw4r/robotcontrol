@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 
 /**
  * 自动恢复无障碍服务（极端工况兜底，仅局域网设备使用）。
@@ -39,7 +40,12 @@ class AutoRecoverAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        registerReceiver(recoverReceiver, IntentFilter(ACTION_RECOVER))
+        // Android 14+ 要求动态注册的接收器显式声明是否导出，否则直接抛 SecurityException；
+        // 这个恢复广播只给本 App（adb/shell 用同一个包发），所以 NOT_EXPORTED。
+        ContextCompat.registerReceiver(
+            this, recoverReceiver, IntentFilter(ACTION_RECOVER),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onDestroy() {

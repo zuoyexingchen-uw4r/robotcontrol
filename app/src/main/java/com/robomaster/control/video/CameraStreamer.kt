@@ -272,6 +272,11 @@ class CameraStreamer(
             }
         }
 
+    // 权限由调用方保证：ConsoleViewModel.startStream() 之前由 MainActivity 申请 CAMERA
+    // （没权限时不会走到 start()）。这里再开一个 Context 只为做运行时检查不划算，
+    // 所以用局部抑制说明清楚；lint 的 MissingPermission 对 openCamera 是硬报错，
+    // 抑制范围只限本函数，其它相机调用仍受检查。
+    @android.annotation.SuppressLint("MissingPermission")
     private suspend fun openAndStream(cfg: Config) = withContext(Dispatchers.IO) {
         currentCfg = cfg
         fpsFallbackTried = false
@@ -748,7 +753,13 @@ class CameraStreamer(
             // 实测 App 侧延迟 128ms（≈4 帧），如果这里报 3~4，光它就占掉 100ms+，
             // 比继续调接收端有意义得多。报 -1 = 编码器没在 output format 里给出该值。
             runCatching {
-                val lat = format.getInteger(MediaFormat.KEY_LATENCY, -1)
+                // MediaFormat#getInteger(String, int) 是 API 29 才有的重载；minSdk 24。
+                // 老设备直接跳过这项诊断（不是功能路径，只是日志）。
+                val lat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    format.getInteger(MediaFormat.KEY_LATENCY, -1)
+                } else {
+                    -1
+                }
                 if (lat >= 0) {
                     onLog("[图传] 编码器实际延迟 $lat 帧（KEY_LATENCY 生效，${lat * 1000 / maxOf(1, currentCfg?.fps ?: 30)}ms）")
                 } else {

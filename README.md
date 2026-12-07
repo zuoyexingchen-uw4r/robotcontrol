@@ -107,13 +107,20 @@ app/src/main/java/com/robomaster/control/
 
 # 已签名 release 包（交付物）
 ./gradlew assembleRelease
-# APK: app/build/outputs/apk/release/app-release.apk
-# 签名：keystore/langya-release.jks（alias=langya，口令在 gradle.properties，
-#      自签 RSA2048/30 年，仅供本机与局域网设备安装）
+# 有 keystore（keystore/langya-release.jks）+ local.properties 里的口令 → 出 app-release.apk
+# 没配 → 只跳过签名，出 app-release-unsigned.apk 并打一行 [signing] 提示（不再有明文默认口令）
 ```
 
-> v0.8 起 Kotlin 2.2.10 + Compose 1.10.4 + Material3 1.4.0；release 打包跳过
-> `lintVital`（AGP 8.7.3 的 lint 分析器与 K2 前端不兼容，会误报崩溃）。
+> v0.8 起 Kotlin 2.2.10 + Compose 1.10.4 + Material3 1.4.0。
+>
+> **lint 已恢复**（v0.9.3）：不再有 `checkReleaseBuilds=false / abortOnError=false` 整块豁免，
+> `lintDebug` 与 release 的 `lintVital` 都真跑。AGP 8.7.3 自带的 lint 31.7.x 与 Kotlin 2.2
+> 的 K2 ABI 不兼容（`KaCallableMemberCall` 由 class 变 interface），会让 Compose/lifecycle
+> 的一串 UAST 检测器连环崩，所以用官方的 `android.experimental.lint.version=8.9.2`
+> （= lint 31.9.2）覆盖 lint 版本，规则一条没关。详见 `gradle.properties` 注释。
+>
+> 构建环境实测（Android Studio 2026.2.2 自带 JBR 是 JDK 25，Gradle 8.9 不支持）：
+> 需 **JDK 21** 跑 Gradle，SDK 需 `platforms;android-36` + `build-tools;37.0.0`。
 
 自测（纯 Kotlin，无 Android 依赖；用 Android Studio 自带 kotlinc 即可）：
 

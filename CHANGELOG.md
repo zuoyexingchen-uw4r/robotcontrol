@@ -103,6 +103,27 @@
   `Settings.serialPort / dataPort`（8765/8766）一并移除。
   LaserBridgeService / NetCore / VisionUdpLink 主链路未改动。
 
+### 构建与 lint（Android Studio 实机验证）
+
+- **lint 真正恢复**：`assembleDebug` / `lintDebug` / `test` / `assembleRelease`
+  （含 `lintVitalRelease`）在 JDK 21 + SDK 36 上全部通过。AGP 8.7.3 自带的
+  lint 31.7.x 与 Kotlin 2.2 的 K2 ABI 不兼容（`KaCallableMemberCall` 由 class 变
+  interface），会连环崩掉 Compose/lifecycle 的 UAST 检测器；用官方
+  `android.experimental.lint.version=8.9.2`（→ lint 31.9.2）覆盖，**没有关任何规则**。
+- lint 恢复后暴露并修掉的 5 个真实问题（都不是误报）：
+  1. `UsbSerialTransport` / `AutoRecoverAccessibilityService` 动态注册接收器缺少
+     `RECEIVER_NOT_EXPORTED`（Android 14+ 直接抛 SecurityException）→ 改
+     `ContextCompat.registerReceiver(..., RECEIVER_NOT_EXPORTED)`；
+  2. `MediaFormat#getInteger(String,int)` 是 API 29 重载，minSdk 24 → 加版本判断；
+  3. `openCamera` 的 `MissingPermission` → 在 `openAndStream` 局部抑制并注明由调用方保证权限；
+  4. `AndroidManifest` 的 CAMERA 权限缺 `uses-feature ... required="false"`
+     （ChromeOS/无前摄设备会被过滤）→ 补 camera / autofocus 两条 uses-feature。
+- **单元测试源码修复**：`SelftestMath.kt` / `SelftestDetect.kt` / `preprocess/Selftest.kt`
+  原来都在默认包各自声明 `pass/fail/check`，Gradle 一起编译时重名冲突（以前只用
+  kotlinc 单独编译过，从没跑过 `gradlew test`）→ 各自加上所属包名，`test` 通过。
+- release 签名按 v0.9.3 的闸门工作：没有 keystore/口令时只跳过签名，产出
+  `app-release-unsigned.apk` 并打印 `[signing] 跳过 release 签名…`。
+
 ## [0.9.2] — 2026-12-03（置信度 >100% 修复 + YOLO 训练框架）
 
 ### 修复

@@ -1,3 +1,5 @@
+package com.robomaster.control.vision
+
 import com.robomaster.control.vision.decide.FireController
 import com.robomaster.control.vision.detect.Hsv
 import com.robomaster.control.vision.detect.MinAreaRect
