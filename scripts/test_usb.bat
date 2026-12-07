@@ -29,10 +29,14 @@ if /i not "%ST%"=="device" (
 echo   Device: %ST%  OK
 
 echo.
-echo [2/5] PC IPv4 addresses - the phone must use one of these:
-for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /C:"IPv4"') do echo    %%a
-echo   (If phone is on same WiFi, use the WiFi IP. If USB tethering on,
-echo    use the RNDIS / Local Area Connection IP.)
+echo [2/5] PC reachable IP (phone must use THIS, not VPN/169.254):
+set "PY=C:\Users\11603\.workbuddy\binaries\python\envs\default\Scripts\python.exe"
+if not exist "%PY%" set "PY=python"
+"%PY%" -c "import sys;sys.path.insert(0,'%~dp0..\\host');from netstack.ipwatch import effective_ip,candidate_ips;print('   MAIN:',effective_ip());[print('   ALT :',x) for x in candidate_ips()[1:]]" 2>nul
+if errorlevel 1 (
+  for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /C:"IPv4"') do echo    %%a
+)
+echo   (Auto-excludes VPN 26.x / 169.254 / loopback. Re-scan QR if IP changed.)
 
 echo.
 echo [3/5] Installing APK 0.9.2 ...
