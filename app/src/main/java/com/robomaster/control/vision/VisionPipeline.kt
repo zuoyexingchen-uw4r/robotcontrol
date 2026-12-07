@@ -8,7 +8,9 @@ import com.robomaster.control.vision.preprocess.Deblur
 import com.robomaster.control.vision.preprocess.Deglare
 import com.robomaster.control.vision.preprocess.GuidedFilter
 import com.robomaster.control.vision.preprocess.Smoothing
+import com.robomaster.control.vision.preprocess.VNormalize
 import com.robomaster.control.vision.track.KalmanFilterCV
+import com.robomaster.control.vision.track.TargetTrackRegistry
 
 /**
  * 视觉主管线：串联 预处理 → 检测 → 追踪 → 决策。
@@ -23,6 +25,17 @@ import com.robomaster.control.vision.track.KalmanFilterCV
  * - 按 detectEveryNFrames 节流（默认每 3 帧），整体 ~10fps 处理
  *
  * 线程模型：由调用方在后台线程调用 [process]，结果经回调回主线程更新 UI。
+ * 因此内部缓冲可以按"单线程"假设懒分配复用（见 [grayBuf] / [rgbBuf] / [normBuf]）。
+ *
+ * ## 2026-12 修复（三项都是联调暴露的）
+ *
+ * 1. **动态 dt**：滤波器按 `System.nanoTime()` 量出的真实帧间隔推进。
+ *    `detectEveryNFrames` 从 3 改成 1、或图传降帧时，固定 dt=0.1 会让速度状态
+ *    按错误时基换算（速度系统性偏差），Q 也跟着不对。
+ * 2. **双目标状态隔离**：see [TargetTrackRegistry]——两类目标各有 age / missedFrames，
+ *    互不污染，漏检超阈值各自 reset。
+ * 3. **单次 CLAHE**：两类目标同开时，归一化只在检测前做一次（原来两个检测器
+ *    各自跑一遍全图 CLAHE，白烧一倍 CPU 且结果逐像素相同）。
  */
 class VisionPipeline(private val settings: VisionSettings) {
 
@@ -49,18 +62,25 @@ class VisionPipeline(private val settings: VisionSettings) {
         val distanceMm: Double,
         val yawDeg: Double,
         val pitchDeg: Double,
-        val age: Int,         // 跟踪帧数
+        val age: Int,         // 该类型目标自己的跟踪帧数
         val pixelSize: Double = 0.0,     // 像素尺寸（亚像素精定位后）
         val orientationDeg: Double = 0.0,// 目标朝向（模 180°）
         val nisGated: Boolean = false,   // 本帧观测被 NIS 判为离群（已降权）
         val trackSigmaPx: Double = 0.0   // 滤波后位置标准差（px，跟踪质量）
     )
 
-    // 卡尔曼滤波器（每个目标类型一个）
-    private val highlandKf = KalmanFilterCV(dt = 0.1)
-    private val baseKf = KalmanFilterCV(dt = 0.1)
+    // 双目标追踪状态（每类目标独立的 age / missedFrames / 卡尔曼）
+    private val trackers = TargetTrackRegistry()
+
     private var frameCounter = 0
-    private var trackedAge = 0
+
+    /** 上一次**有效处理帧**的时刻（nanoTime）；0 = 还没处理过 */
+    private var lastFrameNanos = 0L
+
+    // ── 按 w*h 懒分配的可复用缓冲（单后台线程调用，不需要加锁）──
+    private var grayBuf: ByteArray? = null
+    private var rgbBuf: ByteArray? = null
+    private var normBuf: ByteArray? = null
 
     /** 最近一次结果（UI 读取） */
     @Volatile
@@ -82,18 +102,32 @@ class VisionPipeline(private val settings: VisionSettings) {
             return (lastResult ?: Result()).copy(processed = false)
         }
 
-        val t0 = System.nanoTime()
+        val nowNanos = System.nanoTime()
+        val dtSec = frameDtSec(nowNanos)
+        lastFrameNanos = nowNanos
+
+        val t0 = nowNanos
         var img = rgb
 
         // ── 预处理 ──
         val tPre = System.nanoTime()
         if (settings.deblurEnabled || settings.smoothingEnabled || settings.deglareEnabled) {
-            // 预处理需要灰度图：从 RGB 提取
-            val gray = ByteArray(w * h) { i ->
-                val r = img[i * 3].toInt() and 0xFF
-                val g = img[i * 3 + 1].toInt() and 0xFF
-                val b = img[i * 3 + 2].toInt() and 0xFF
-                ((r * 30 + g * 59 + b * 11) / 100).toByte()
+            val nPix = w * h
+            // 预处理需要灰度图：从 RGB 提取（复用缓冲，避免每帧 300KB 分配）
+            var gray = grayBuf
+            if (gray == null || gray.size != nPix) {
+                gray = ByteArray(nPix)
+                grayBuf = gray
+            }
+            var p = 0
+            var i3 = 0
+            while (p < nPix) {
+                val r = rgb[i3].toInt() and 0xFF
+                val g = rgb[i3 + 1].toInt() and 0xFF
+                val b = rgb[i3 + 2].toInt() and 0xFF
+                gray[p] = ((r * 30 + g * 59 + b * 11) / 100).toByte()
+                p++
+                i3 += 3
             }
             var processed = gray
             if (settings.deblurEnabled) {
@@ -116,55 +150,98 @@ class VisionPipeline(private val settings: VisionSettings) {
             }
             // 将亮度处理结果以增量方式回填 RGB，保留原有色差供 HSV 检测。
             // 直接丢弃 processed 会让三个预处理开关只耗算力、不影响检测结果。
-            img = ByteArray(rgb.size) { i ->
-                val p = i / 3
-                val delta = (processed[p].toInt() and 0xFF) - (gray[p].toInt() and 0xFF)
-                ((rgb[i].toInt() and 0xFF) + delta).coerceIn(0, 255).toByte()
+            var work = rgbBuf
+            if (work == null || work.size != rgb.size) {
+                work = ByteArray(rgb.size)
+                rgbBuf = work
             }
+            var idx = 0
+            while (idx < rgb.size) {
+                val px = idx / 3
+                val delta = (processed[px].toInt() and 0xFF) - (gray[px].toInt() and 0xFF)
+                work[idx] = ((rgb[idx].toInt() and 0xFF) + delta).coerceIn(0, 255).toByte()
+                idx++
+            }
+            img = work
         }
         val preprocessMs = (System.nanoTime() - tPre) / 1_000_000
 
         // ── 检测 ──
         val tDet = System.nanoTime()
-        val cam = TargetDetector.CameraParams(w, h)
+        val cam = TargetDetector.CameraParams(
+            imageWidth = w,
+            imageHeight = h,
+            hFovDeg = settings.hFovDeg.toDouble(),
+            highlandPanelMm = settings.highlandPanelMm.toDouble(),
+            baseTargetMm = settings.baseTargetMm.toDouble()
+        )
+        // 两类目标同开时归一化只做一次：两个检测器都收到 normalizeV=false，
+        // 否则同一帧会被 CLAHE 处理两遍（结果相同，纯浪费 CPU）。
+        val preNormalize = TargetDetector.planPreNormalize(
+            highlandEnabled = settings.highlandTargetEnabled,
+            baseEnabled = settings.baseTargetEnabled,
+            normalizeV = settings.vNormalizeEnabled
+        )
+        if (preNormalize) {
+            var nb = normBuf
+            if (nb == null || nb.size != img.size) {
+                nb = ByteArray(img.size)
+                normBuf = nb
+            }
+            nb = VNormalize.claheVCopy(img, w, h, nb)
+            normBuf = nb
+            img = nb
+        }
+        val normalizeInDetector = settings.vNormalizeEnabled && !preNormalize
         val targets = ArrayList<TargetDetector.Target>()
         if (settings.highlandTargetEnabled) {
-            targets.addAll(TargetDetector.detectHighland(img, w, h, cam, normalizeV = settings.vNormalizeEnabled))
+            targets.addAll(
+                TargetDetector.detectHighland(img, w, h, cam, normalizeV = normalizeInDetector)
+            )
         }
         if (settings.baseTargetEnabled) {
-            targets.addAll(TargetDetector.detectBase(img, w, h, cam, normalizeV = settings.vNormalizeEnabled))
+            targets.addAll(
+                TargetDetector.detectBase(img, w, h, cam, normalizeV = normalizeInDetector)
+            )
         }
         val detectMs = (System.nanoTime() - tDet) / 1_000_000
 
-        // ── 追踪 ──
+        // ── 追踪（双目标状态隔离）──
         var tracked: TrackedTarget? = null
-        if (settings.trackingEnabled && targets.isNotEmpty()) {
-            // 选置信度最高的目标跟踪
-            val best = targets.maxByOrNull { it.confidence }!!
-            val kf = when (best.type) {
-                TargetDetector.Target.Type.HIGHLAND -> highlandKf
-                TargetDetector.Target.Type.BASE -> baseKf
+        if (settings.trackingEnabled) {
+            var bestDet: TargetDetector.Target? = null
+            var bestState: TargetTrackRegistry.State? = null
+            for (type in TRACK_TYPES) {
+                val det = targets.filter { it.type == type }.maxByOrNull { it.confidence }
+                if (det == null) {
+                    // 本帧没选中这一类：只累计它自己的漏检，绝不动另一类
+                    trackers.miss(type)
+                    continue
+                }
+                val st = trackers.update(type, det.cx, det.cy, dtSec)
+                val cur = bestDet
+                if (cur == null || det.confidence > cur.confidence) {
+                    bestDet = det
+                    bestState = st
+                }
             }
-            kf.predict()
-            val accepted = kf.update(best.cx, best.cy)
-            val (px, py) = kf.position()
-            val (vx, vy) = kf.velocity()
-            trackedAge++
-            tracked = TrackedTarget(
-                type = best.type,
-                cx = px, cy = py,
-                vx = vx, vy = vy,
-                distanceMm = best.distanceMm,
-                yawDeg = best.yawDeg,
-                pitchDeg = best.pitchDeg,
-                age = trackedAge,
-                pixelSize = best.pixelSize,
-                orientationDeg = best.orientationDeg,
-                nisGated = !accepted,
-                trackSigmaPx = kf.positionSigma()
-            )
-        } else {
-            trackedAge = 0
+            val det = bestDet
+            val st = bestState
+            if (det != null && st != null) {
+                tracked = TrackedTarget(
+                    type = det.type,
+                    cx = st.cx, cy = st.cy,
+                    vx = st.vx, vy = st.vy,
+                    distanceMm = det.distanceMm,
+                    yawDeg = det.yawDeg,
+                    pitchDeg = det.pitchDeg,
+                    age = st.age,
+                    pixelSize = det.pixelSize,
+                    orientationDeg = det.orientationDeg,
+                    nisGated = st.nisGated,
+                    trackSigmaPx = st.sigmaPx
+                )
+            }
         }
 
         // ── 开火决策 ──
@@ -199,12 +276,38 @@ class VisionPipeline(private val settings: VisionSettings) {
         return result
     }
 
+    /**
+     * 真实帧间隔（秒）：用上一帧的 nanoTime 量，钳位到
+     * [KalmanFilterCV.DT_MIN]..[KalmanFilterCV.DT_MAX]。
+     *
+     * 为什么不用 detectEveryNFrames 反推：节流值会被下拉菜单随时改，相机的实际
+     * 出帧间隔也会随 AE / 曝光时间浮动（暗光下 15fps 掉到 8fps 很常见）。只有
+     * 时间戳是"实际发生了什么"的唯一可信来源。
+     */
+    private fun frameDtSec(nowNanos: Long): Double {
+        val prev = lastFrameNanos
+        if (prev == 0L) return DEFAULT_DT_SEC
+        val raw = (nowNanos - prev) / 1_000_000_000.0
+        return raw.coerceIn(KalmanFilterCV.DT_MIN, KalmanFilterCV.DT_MAX)
+    }
+
     /** 重置追踪状态（切换目标类型/重新启动时调用） */
     fun reset() {
         frameCounter = 0
-        trackedAge = 0
+        lastFrameNanos = 0L
         lastResult = null
-        highlandKf.reset()
-        baseKf.reset()
+        trackers.reset()
+        // 冷却也要清：重启视觉后第一帧就该能打，而不是等上一轮的 500ms 冷却走完
+        FireController.resetCooldown()
+    }
+
+    companion object {
+        /** 首次进帧（还没量过间隔）时用的默认 dt：≈ 10fps 处理节奏 */
+        private const val DEFAULT_DT_SEC = 0.1
+
+        private val TRACK_TYPES = arrayOf(
+            TargetDetector.Target.Type.HIGHLAND,
+            TargetDetector.Target.Type.BASE
+        )
     }
 }

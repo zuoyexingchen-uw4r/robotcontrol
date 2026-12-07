@@ -32,8 +32,28 @@ object VNormalize {
     /** clip limit 系数（相对块内均值的倍数） */
     private const val CLIP = 2.0
 
+    private val calls = java.util.concurrent.atomic.AtomicLong()
+
+    /**
+     * 累计执行次数（诊断/自测用）。
+     *
+     * 用途有两个：现场日志可以确认"一帧到底跑了几遍 CLAHE"；自测里可以精确断言
+     * 双目标同开时只跑一次（见 `SelftestVisionFix`）。
+     */
+    val claheCalls: Long get() = calls.get()
+
+    /** 清零计数（自测用） */
+    fun resetCalls() {
+        calls.set(0)
+    }
+
     /**
      * 就地归一化 RGB 图的 V 通道（CLAHE）。
+     *
+     * 2026-12：两个循环都改成 **y/x 双层**。老实现是单层 `while (i < n)`，每个像素
+     * 都要算 `i % w`（取模）和 `i / w`（除法）来还原行列号——640×480 上就是每帧
+     * 两遍 30 万次除法+取模。双层循环里行号是天然的循环变量，块的行索引
+     * `ty / ty0 / ty1 / wy` 全部外提到外层，内层只剩一次列方向换算。
      *
      * @param rgb w*h*3，行优先 R,G,B
      * @param w 宽
@@ -42,6 +62,7 @@ object VNormalize {
     fun claheVInPlace(rgb: ByteArray, w: Int, h: Int) {
         val n = w * h
         if (n <= 0) return
+        calls.incrementAndGet()
 
         // 块尺寸（含边缘不足一块的余量，按浮点块坐标处理）
         val tw = w.toDouble() / TILES
@@ -49,17 +70,20 @@ object VNormalize {
 
         // ── 1) 每块直方图 + clip + CDF 映射表 ──
         val hists = Array(TILES * TILES) { IntArray(256) }
-        var i = 0
-        while (i < n) {
-            val v = maxOf(
-                rgb[i * 3].toInt() and 0xFF,
-                rgb[i * 3 + 1].toInt() and 0xFF,
-                rgb[i * 3 + 2].toInt() and 0xFF
-            )
-            val tx = min(TILES - 1, ((i % w) / tw).toInt())
-            val ty = min(TILES - 1, ((i / w) / th).toInt())
-            hists[ty * TILES + tx][v]++
-            i++
+        val tileOfX = IntArray(w) { x -> min(TILES - 1, (x / tw).toInt()) }
+        for (y in 0 until h) {
+            val ty = min(TILES - 1, (y / th).toInt())
+            val tileRow = ty * TILES
+            val rowBase = y * w
+            for (x in 0 until w) {
+                val i3 = (rowBase + x) * 3
+                val v = maxOf(
+                    rgb[i3].toInt() and 0xFF,
+                    rgb[i3 + 1].toInt() and 0xFF,
+                    rgb[i3 + 2].toInt() and 0xFF
+                )
+                hists[tileRow + tileOfX[x]][v]++
+            }
         }
 
         val maps = Array(TILES * TILES) { IntArray(256) }
@@ -94,45 +118,65 @@ object VNormalize {
         }
 
         // ── 2) 逐像素：双线性插值 4 个邻近块的映射，再按比例缩放 RGB ──
-        i = 0
-        while (i < n) {
-            val x = i % w
-            val y = i / w
-            // 像素所在块的浮点坐标（块中心在 (t+0.5)*tile）
+        // 列方向的块坐标/权重与行无关，提前算一次
+        val tx0Of = IntArray(w)
+        val tx1Of = IntArray(w)
+        val wxOf = DoubleArray(w)
+        for (x in 0 until w) {
             val fx = x / tw - 0.5
-            val fy = y / th - 0.5
             val tx0 = fx.toInt().coerceIn(0, TILES - 1)
+            tx0Of[x] = tx0
+            tx1Of[x] = (tx0 + 1).coerceIn(0, TILES - 1)
+            wxOf[x] = (fx - tx0).coerceIn(0.0, 1.0)
+        }
+
+        for (y in 0 until h) {
+            // 行常量全部外提：老实现每个像素都要重算
+            val fy = y / th - 0.5
             val ty0 = fy.toInt().coerceIn(0, TILES - 1)
-            val tx1 = (tx0 + 1).coerceIn(0, TILES - 1)
             val ty1 = (ty0 + 1).coerceIn(0, TILES - 1)
-            // 双线性权重（相对块中心）
-            val wx = (fx - tx0).coerceIn(0.0, 1.0)
             val wy = (fy - ty0).coerceIn(0.0, 1.0)
-            val r = rgb[i * 3].toInt() and 0xFF
-            val g = rgb[i * 3 + 1].toInt() and 0xFF
-            val b = rgb[i * 3 + 2].toInt() and 0xFF
-            val v = maxOf(r, g, b)
-            // 4 块映射插值
-            val m00 = maps[ty0 * TILES + tx0][v]
-            val m10 = maps[ty0 * TILES + tx1][v]
-            val m01 = maps[ty1 * TILES + tx0][v]
-            val m11 = maps[ty1 * TILES + tx1][v]
-            val top = m00 + (m10 - m00) * wx
-            val bot = m01 + (m11 - m01) * wx
-            val vNew = (top + (bot - top) * wy).roundToInt()
-            if (vNew != v && v > 0) {
-                val s = vNew.toDouble() / v
-                rgb[i * 3] = clamp255((r * s).roundToInt()).toByte()
-                rgb[i * 3 + 1] = clamp255((g * s).roundToInt()).toByte()
-                rgb[i * 3 + 2] = clamp255((b * s).roundToInt()).toByte()
+            val mapBaseTop = ty0 * TILES
+            val mapBaseBot = ty1 * TILES
+            val rowBase = y * w
+            for (x in 0 until w) {
+                val i3 = (rowBase + x) * 3
+                val r = rgb[i3].toInt() and 0xFF
+                val g = rgb[i3 + 1].toInt() and 0xFF
+                val b = rgb[i3 + 2].toInt() and 0xFF
+                val v = maxOf(r, g, b)
+                // 4 块映射插值（列块号已预算）
+                val tx0 = tx0Of[x]
+                val tx1 = tx1Of[x]
+                val m00 = maps[mapBaseTop + tx0][v]
+                val m10 = maps[mapBaseTop + tx1][v]
+                val m01 = maps[mapBaseBot + tx0][v]
+                val m11 = maps[mapBaseBot + tx1][v]
+                val wx = wxOf[x]
+                val top = m00 + (m10 - m00) * wx
+                val bot = m01 + (m11 - m01) * wx
+                val vNew = (top + (bot - top) * wy).roundToInt()
+                if (vNew != v && v > 0) {
+                    val s = vNew.toDouble() / v
+                    rgb[i3] = clamp255((r * s).roundToInt()).toByte()
+                    rgb[i3 + 1] = clamp255((g * s).roundToInt()).toByte()
+                    rgb[i3 + 2] = clamp255((b * s).roundToInt()).toByte()
+                }
             }
-            i++
         }
     }
 
     /** 非就地版本：返回新数组 */
-    fun claheVCopy(rgb: ByteArray, w: Int, h: Int): ByteArray {
-        val out = rgb.copyOf()
+    fun claheVCopy(rgb: ByteArray, w: Int, h: Int): ByteArray = claheVCopy(rgb, w, h, null)
+
+    /**
+     * 非就地版本（复用缓冲）：[reuse] 尺寸正好是 w*h*3 时直接写进去，避免每帧
+     * 再分配一个 640×480×3 = 900KB 的数组（视觉管线单线程调用，可安全复用）。
+     */
+    fun claheVCopy(rgb: ByteArray, w: Int, h: Int, reuse: ByteArray?): ByteArray {
+        val need = w * h * 3
+        val out = if (reuse != null && reuse.size == need) reuse else ByteArray(need)
+        System.arraycopy(rgb, 0, out, 0, min(need, min(rgb.size, out.size)))
         claheVInPlace(out, w, h)
         return out
     }

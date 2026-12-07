@@ -54,6 +54,28 @@ class VisionSettings private constructor(context: Context) {
         get() = sp.getBoolean("v_normalize", true)
         set(v) = sp.edit().putBoolean("v_normalize", v).apply()
 
+    // ─────────── 相机与靶标标定（2026-12 起可配，换镜头/换规则版本不用改代码）───────────
+
+    /**
+     * 水平视场角（度）：针孔测距里 focal_px = (w/2) / tan(hFov/2)。
+     * 默认 65°（典型手机广角的后摄）；棋盘格标定后可填实测值。
+     */
+    var hFovDeg: Float
+        get() = sp.getFloat("h_fov_deg", DEFAULT_HFOV_DEG)
+        set(v) = sp.edit().putFloat("h_fov_deg", v.coerceIn(MIN_HFOV_DEG, MAX_HFOV_DEG)).apply()
+
+    /** 高地靶单块面板边长（mm）：规则书 2 大 + 2 小，这里按大板边长计 */
+    var highlandPanelMm: Float
+        get() = sp.getFloat("highland_panel_mm", DEFAULT_HIGHLAND_PANEL_MM)
+        set(v) = sp.edit()
+            .putFloat("highland_panel_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)).apply()
+
+    /** 基地靶圆靶直径（mm） */
+    var baseTargetMm: Float
+        get() = sp.getFloat("base_target_mm", DEFAULT_BASE_TARGET_MM)
+        set(v) = sp.edit()
+            .putFloat("base_target_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)).apply()
+
     // ─────────── 目标检测 ───────────
 
     /** 高地靶检测（4 面板绿框标靶板） */
@@ -95,7 +117,14 @@ class VisionSettings private constructor(context: Context) {
         get() = sp.getBoolean("navigation", false)
         set(v) = sp.edit().putBoolean("navigation", v).apply()
 
-    /** HUD 设置快照；键名与 pc_hud/warhud/protocol.py 保持一致。 */
+    /**
+     * HUD 设置快照；键名与 pc_hud/warhud/protocol.py 保持一致。
+     *
+     * 2026-12 追加三个标定键（h_fov_deg / highland_panel_mm / base_target_mm）：
+     * **只增不改**，老键名与类型原样保留，老上位机读到这里多出来的键直接忽略即可。
+     * 数值统一用 Double 传出——JSONObject.put 遇到 Float 会抛
+     * "cannot be converted to JSONObject"，这是条容易踩的暗坑。
+     */
     fun snapshot(): Map<String, Any> = mapOf(
         "deblur" to deblurEnabled,
         "smoothing" to smoothingEnabled,
@@ -108,6 +137,9 @@ class VisionSettings private constructor(context: Context) {
         "guided_filter" to guidedFilterEnabled,
         "v_normalize" to vNormalizeEnabled,
         "detect_every_n" to detectEveryNFrames,
+        "h_fov_deg" to hFovDeg.toDouble(),
+        "highland_panel_mm" to highlandPanelMm.toDouble(),
+        "base_target_mm" to baseTargetMm.toDouble(),
     )
 
     /** 应用 HUD 远程设置。只接受白名单键和正确类型，返回是否实际接受。 */
@@ -126,12 +158,31 @@ class VisionSettings private constructor(context: Context) {
             "detect_every_n" -> if (value is Number) {
                 detectEveryNFrames = value.toInt()
             } else return false
+            "h_fov_deg" -> if (value is Number) {
+                hFovDeg = value.toFloat()
+            } else return false
+            "highland_panel_mm" -> if (value is Number) {
+                highlandPanelMm = value.toFloat()
+            } else return false
+            "base_target_mm" -> if (value is Number) {
+                baseTargetMm = value.toFloat()
+            } else return false
             else -> return false
         }
         return true
     }
 
     companion object {
+        /** 与 TargetDetector.* 默认值保持一致（同源：规则书估值，待实测标定） */
+        const val DEFAULT_HFOV_DEG = 65.0f
+        const val DEFAULT_HIGHLAND_PANEL_MM = 120.0f
+        const val DEFAULT_BASE_TARGET_MM = 150.0f
+
+        private const val MIN_HFOV_DEG = 20.0f
+        private const val MAX_HFOV_DEG = 150.0f
+        private const val MIN_SIZE_MM = 10.0f
+        private const val MAX_SIZE_MM = 2000.0f
+
         @Volatile private var inst: VisionSettings? = null
 
         fun get(context: Context): VisionSettings =

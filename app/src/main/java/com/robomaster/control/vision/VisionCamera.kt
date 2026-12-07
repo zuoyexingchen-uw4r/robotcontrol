@@ -139,7 +139,20 @@ class VisionCamera(
          * 兼容各种 pixelStride/rowStride 布局（不同设备 YUV 平面排布不同）。
          * OpenCV 接入时也可直接用 YUV 平面构造 Mat，省去转换。
          */
-        fun yuv420ToRgb(image: Image, w: Int, h: Int): ByteArray {
+        fun yuv420ToRgb(image: Image, w: Int, h: Int): ByteArray =
+            yuv420ToRgb(image, w, h, null)
+
+        /**
+         * YUV_420_888 → RGB，**复用调用方缓冲**。
+         *
+         * 视觉分析按 15fps 跑，每帧都新分配一个 w*h*3 的数组（640×480 = 900KB，
+         * 1080p = 6MB）会稳定制造大对象 GC 抖动：Hero 等中端机上一次 YGC 就能让
+         * 单帧处理时间翻倍，表现是"跟踪突然丢几帧"。
+         *
+         * @param reuse 上次返回的缓冲；尺寸正好等于 w*h*3 时直接覆写并返回同一个对象，
+         *   否则新分配。调用方把返回值存回去即可（`buf = yuv420ToRgb(..., buf)`）。
+         */
+        fun yuv420ToRgb(image: Image, w: Int, h: Int, reuse: ByteArray?): ByteArray {
             val yPlane = image.planes[0]
             val uPlane = image.planes[1]
             val vPlane = image.planes[2]
@@ -153,7 +166,9 @@ class VisionCamera(
             val vRowStride = vPlane.rowStride
             val vPixStride = vPlane.pixelStride
 
-            val rgb = ByteArray(w * h * 3)
+            val need = w * h * 3
+            val rgb = if (reuse != null && reuse.size == need) reuse else ByteArray(need)
+            var idx = 0
             for (y in 0 until h) {
                 val uvY = y / 2
                 for (x in 0 until w) {
@@ -171,10 +186,10 @@ class VisionCamera(
                     val g = (298 * c - 100 * d - 208 * e + 128) shr 8
                     val b = (298 * c + 516 * d + 128) shr 8
 
-                    val idx = (y * w + x) * 3
                     rgb[idx] = r.coerceIn(0, 255).toByte()
                     rgb[idx + 1] = g.coerceIn(0, 255).toByte()
                     rgb[idx + 2] = b.coerceIn(0, 255).toByte()
+                    idx += 3
                 }
             }
             return rgb

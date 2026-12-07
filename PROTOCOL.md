@@ -21,7 +21,8 @@
 | 图传视频 | UDP | **监听**（`recvfrom`） | 发送 | 46000 |
 
 好处：电脑侧不用维护服务端生命周期，链路方向单一，不会出现"两边都在等对方"的死锁；
-手机侧断线由 `TcpChannel` 自动重连。UDP 无连接概念，等价于电脑监听端口。
+手机侧断线自动重连（旧 `TcpChannel` 已随 `bridge/` 模块删除，串口透传改由非图传流
+`FA 5B` 槽承担，见 `NETSTACK.md`）。UDP 无连接概念，等价于电脑监听端口。
 
 ## ① 串口透传（电脑 ⇄ CH343）
 
@@ -40,7 +41,12 @@
 ## ② 摄像头图传（GameStream 视频包格式）
 
 - 视频：**H.264 / HEVC over UDP**（无重传、低延迟），Annex-B 裸流，编码器输出直接切分片。
-- 控制：**TCP**（默认 `47000`），**电脑监听该端口**，手机连上后电脑周期性发 4B 大端 `0x0301`（`SS_RFI_REQUEST`）请求立即出 IDR 关键帧。
+- 控制（关键帧请求）：**UDP 回发视频源地址**。手机 `GameStreamSender.runRxLoop()` 就在
+  **视频 socket** 上 `recv`，只认 4 字节大端 `00 00 03 01`（`SS_RFI_REQUEST`）；
+  上位机把这些字节发回最近一次收到视频包的 `(ip, port)` 即可，手机**不监听任何端口**。
+  `CameraStreamer.Config.controlPort` 已标 `@Deprecated`。
+  上位机 `host/spaa/rx_video.py` 另保留一条 **TCP `ctrl_port` 监听**，只给
+  Moonlight/Sunshine 风格客户端用（它们会主动连 TCP 取关键帧请求），手机端不连它。
 - 编码：Camera2 Surface 零拷贝 → MediaCodec（H.264 或 HEVC，App 子菜单可选）。
 - 编码器选择见下。csd-0/1/2（SPS/PPS 或 VPS/SPS/PPS）缓存并拼到关键帧前。
 
@@ -128,6 +134,43 @@ python host/rs_selftest.py
 视觉管线决策经 USB（OTG-CH343）直连下位机发送，**独立于主协议**
 （主协议 0xA5 0x5A + CRC16 用于遥测/心跳/底盘）。视觉指令用专用帧头，
 下位机按帧头第二字节区分命令类型。待与电控核对后可并入主协议。
+
+### 主控下行指令帧（0xAA 0x55 / type=0x02，39B）
+
+上位机「装填 / 起落架 / 重启 / 断电」四个动作走这条帧，格式与**上行遥测**同构，
+只有 `type` 不同（上行 `0x01`、下行 `0x02`），实现见
+`host/spaa/rx_aux.py: build_master_down()` 与固件
+`firmware/esp32_laser_bridge_reference.ino: parse_master_down()`：
+
+| off | len | 字段 | 说明 |
+|---|---|---|---|
+| 0 | 2 | HEAD | `AA 55` |
+| 2 | 1 | type | `0x02` = 下行指令 |
+| 3 | 2 | seq | 小端 u16，上位机自增 |
+| 5 | 32 | fields[16] | i16 小端；`fields[1]` = cmd 位 |
+| 37 | 2 | crc16 | 对 `frame[2:37]` 算 MODBUS CRC（poly 0xA001, init 0xFFFF） |
+
+**cmd 位（fields[1]）**：
+
+| bit | 名称 | 语义 | 上位机侧门槛 |
+|---|---|---|---|
+| 0 | fire | 开火（保留，实际开火走 `FA AF`） | — |
+| 1 | estop | 急停（保留） | — |
+| 2 | reload | 装填弹药（脉冲，单次） | 单按 |
+| 3 | gear_down | 起落架放下 | 单按，与 bit4 互斥 |
+| 4 | gear_up | 起落架收起 | 单按 |
+| 5 | restart | 重启电控 | **必须长按 ≥3s** |
+| 6 | power_off | 断开车辆电源 | **必须长按 ≥3s** |
+
+其余字段（`fields[2]` 起）预留给速度/摩擦轮等，当前为 0。
+
+**承载**：不新增网络类型，走非图传流的下行 `FA 5B` 槽
+（`FA 5B | len | bytes…`，每槽 ≤55B，见 `NETSTACK.md` §2），
+手机侧 `UartSlot.uartDown` 解出原始字节后经 CH343 写进下位机。
+
+> ⚠️ `restart` / `power_off` 的长按确认是**上位机 UI 的硬性要求**
+> （`host/spaa/hold_gate.py`，自测覆盖"单按不触发 / 到点只触发一次 / 松开即取消"）。
+> 任何改动都**不允许**把它退化成单按直接下发。
 
 ### 开火指令（FireController，帧头 0xFA 0xAF）
 

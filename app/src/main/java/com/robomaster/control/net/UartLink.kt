@@ -10,6 +10,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -105,8 +106,12 @@ class UartLink(
     private val fecBuf = ArrayList<ByteArray>(NetProto.FEC_K)
     private var blockNo = 0
     private var globalIdx = 0L
-    private var seq = 0
-    private var fragGroup = 0
+
+    /** 包序号；两个线程会并发取号（见 [nextSeq]） */
+    private val seq = AtomicInteger(0)
+
+    /** 长帧分片组号；调用线程 [sendJson] 与 net-sender 线程并发取号 */
+    private val fragGroup = AtomicInteger(0)
     private var kaSeqNo = 0
 
     @Volatile private var running = false
@@ -196,7 +201,7 @@ class UartLink(
             log("JSON 过大（${bytes.size}B），丢弃")
             return
         }
-        val gid = fragGroup++ and 0xFFFF
+        val gid = fragGroup.getAndIncrement() and 0xFFFF
         for (i in 0 until fragCount) {
             val from = i * NetProto.MAX_PAYLOAD
             val to = minOf(bytes.size, from + NetProto.MAX_PAYLOAD)
@@ -511,7 +516,15 @@ class UartLink(
 
     private fun kaLoop() {
         while (running) {
-            Thread.sleep(KA_INTERVAL_MS)
+            try {
+                Thread.sleep(KA_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                // stop() 用 interrupt() 收线程：这里是**正常退出路径**，不是异常。
+                // 老实现没接这个异常，停止链路时 logcat 会被两条未捕获栈刷屏
+                // （InterruptedException: sleep interrupted），现场排查时非常干扰。
+                Thread.currentThread().interrupt()
+                return
+            }
             if (!running) break
             val slot = UartSlot.keepAlive(kaSeqNo++, nowMs())
             pushSlot(slot, urgent = false)   // 与雷达同一条数据流，暴露整列问题
@@ -521,7 +534,12 @@ class UartLink(
 
     private fun statLoop() {
         while (running) {
-            Thread.sleep(1000)
+            try {
+                Thread.sleep(1000)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
             if (!running) break
             val st = snapshot()
             onStats?.invoke(st)
@@ -561,11 +579,18 @@ class UartLink(
 
     // ───────────────────────── 工具 ─────────────────────────
 
-    private fun nextSeq(): Int {
-        val s = seq
-        seq = (seq + 1) and 0xFFFF
-        return s
-    }
+    /**
+     * 取下一个包序号（16 位回绕）。
+     *
+     * 原来是普通 `var seq` 上的 `seq++`：调用线程的 [sendJson]（视觉结果/设置）和
+     * net-sender 线程的 [sendSlots]（点云/控制帧）会同时进来，读-改-写不是原子的，
+     * 两个包可能拿到**同一个序号**。而接收端按 (seq, blockId, shardStart) 去重，
+     * 撞号的后一包会被当成"重放副本"直接丢弃 —— 表现是偶发的视觉帧/控制帧丢失，
+     * 且越忙越频繁。改成 AtomicInteger 后取号严格单调。
+     *
+     * 可见性放宽到 internal 只为让 `SelftestNet` 能并发压这个不变量。
+     */
+    internal fun nextSeq(): Int = seq.getAndIncrement() and 0xFFFF
 
     private fun spawn(name: String, body: () -> Unit) {
         val t = Thread({

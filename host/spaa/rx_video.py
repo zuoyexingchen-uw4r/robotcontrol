@@ -42,9 +42,15 @@ class VideoReceiver:
         self.running = False
         self._sock: socket.socket | None = None
         self._ctrl_srv: socket.socket | None = None
+        # 关键帧请求实际走 **UDP 回发视频源地址**（与手机端实现对齐，见 §关键帧请求）
+        self._ctrl_udp: socket.socket | None = None
+        self._peer: tuple[str, int] | None = None
+        self._ctrl_clients: list[socket.socket] = []
+        self._ctrl_lock = threading.Lock()
         self._need_idr = threading.Event()
         self._thread: threading.Thread | None = None
         self._ctrl_thread: threading.Thread | None = None
+        self._ctrl_accept_thread: threading.Thread | None = None
         # 录制文件句柄在 rx 线程写、Qt 主线程启停：用锁保护，避免
         # "主线程 close 后 rx 线程还在 write" 抛 ValueError 打死接收线程。
         self._rec_lock = threading.Lock()
@@ -99,9 +105,41 @@ class VideoReceiver:
         self._thread.start()
         self._ctrl_thread = threading.Thread(target=self._ctrl_loop, name="video-ctrl", daemon=True)
         self._ctrl_thread.start()
+        self._ctrl_accept_thread = threading.Thread(
+            target=self._ctrl_accept_loop, name="video-ctrl-tcp", daemon=True)
+        self._ctrl_accept_thread.start()
 
     def stop(self) -> None:
+        """优雅停机：置位 → 唤醒等待 → 关 socket，任何一步都不能少。
+
+        老实现只把 running 置 False：
+        * 收包线程卡在 `recvfrom` 上要等满 0.5s 的 settimeout 才回来；
+        * 关键帧线程卡在 `_need_idr.wait(timeout=2.0)` 上要等满 2s；
+        * 关窗口时 Qt 主线程在这两处合计能堵上两秒多，用户感觉是"点了关闭卡死"。
+        现在直接把 event 置位、并把三个 socket 关掉，recvfrom/accept 立即抛错返回。
+        """
         self.running = False
+        self._need_idr.set()          # 唤醒 _ctrl_loop 里的 wait()
+        for s in (self._sock, self._ctrl_srv, self._ctrl_udp):
+            try:
+                if s is not None:
+                    s.close()
+            except OSError:
+                pass
+        self._sock = None
+        self._ctrl_srv = None
+        self._ctrl_udp = None
+        with self._ctrl_lock:
+            for cs in self._ctrl_clients:
+                try:
+                    cs.close()
+                except OSError:
+                    pass
+            self._ctrl_clients.clear()
+        # 线程都是 daemon，但等一小会儿让它们自己收尾，避免日志交错
+        for t in (self._thread, self._ctrl_thread, self._ctrl_accept_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=0.3)
 
     def request_idr(self) -> None:
         """置位关键帧请求（限流在 ctrl 线程里做）。"""
@@ -140,8 +178,10 @@ class VideoReceiver:
                     self._flush_stats()
                     continue
                 except OSError as e:
-                    print(f"[video] recv 中断：{e}", file=sys.stderr)
+                    if self.running:
+                        print(f"[video] recv 中断：{e}", file=sys.stderr)
                     break
+                self._peer = _addr          # 关键帧请求要发回这个源地址
                 self._on_packet(pkt)
                 self._flush_stats()
         finally:
@@ -396,9 +436,31 @@ class VideoReceiver:
         s["idr_demand"] = self.stat["idr_demand"]
         return s
 
-    # ─────────── 关键帧请求（TCP 47000，本机监听）───────────
+    # ─────────── 关键帧请求（与手机端对齐：UDP 回发视频源地址）───────────
+    #
+    # ⚠️ 协议对齐（2026-12 核对后修正）：
+    #
+    # 手机端 `video/GameStreamSender.kt` 的关键帧请求接收方式是
+    #   **在视频 socket 上 `socket.receive()`**，只认 4 字节大端 `00 00 03 01`
+    #   （`SS_RFI_REQUEST`），注释写明"上位机把请求发回本 socket 的源地址，
+    #   手机不需要监听任何端口"。`CameraStreamer.Config.controlPort` 也已经被标成
+    #   `@Deprecated("图传控制已改为 UDP 回发视频源地址")`。
+    #
+    # 而本文件老实现是**在 TCP 47000 上监听**，等手机来连、连上之后才发 4 字节——
+    # 手机端根本没有 TCP 客户端，所以这条链路永远等不到连接，`request_idr()`（K 键、
+    # 丢包后自动补帧）在真机上 100% 无效，只是界面上看不出来。
+    #
+    # 现在以 UDP 为主路径：从本机一个临时 UDP 端口把 `00 00 03 01` 发给最近一次
+    # 收到视频包的源地址（= 手机视频 socket），手机 `runRxLoop` 立刻回一个 IDR。
+    # TCP 监听**保留**为兼容通道：Moonlight/Sunshine 风格的客户端确实会主动连
+    # TCP 找关键帧请求，连着的时候照旧往那条连接上发 4 字节。
 
-    def _ctrl_loop(self) -> None:
+    IDR_REQUEST = struct.pack(">I", 0x0301)     # SS_RFI_REQUEST
+    IDR_MIN_INTERVAL_S = 0.3                    # IDR 太密会挤掉 P 帧预算
+    IDR_KEEPALIVE_S = 2.0                       # 无请求也每 2s 兜底要一个
+
+    def _ctrl_accept_loop(self) -> None:
+        """可选的 TCP 兼容通道（手机端不连，Moonlight 风格客户端会连）。"""
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -407,47 +469,70 @@ class VideoReceiver:
             srv.settimeout(1.0)
             self._ctrl_srv = srv
         except OSError as e:
-            print(f"[ctrl] 监听 {self.cfg['ctrl_port']} 失败：{e}", file=sys.stderr)
+            # 端口被占不算错误：UDP 主路径照样工作
+            print(f"[ctrl] TCP {self.cfg['ctrl_port']} 未监听（UDP 关键帧请求仍生效）：{e}",
+                  file=sys.stderr)
             return
-
-        try:
-            while self.running:
-                try:
-                    cs, _addr = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                self.stat["ctrl_connected"] = True
-                last_kf = 0.0
-                try:
-                    while self.running:
-                        # 周期兜底 2s；被事件唤醒则立即发
-                        self._need_idr.wait(timeout=2.0)
-                        if not self.running:
-                            break
-                        demand = self._need_idr.is_set()
-                        now = time.time()
-                        if now - last_kf < 0.3:      # 限流：IDR 太密会挤掉 P 帧预算
-                            time.sleep(max(0.0, 0.3 - (now - last_kf)))
-                            continue
-                        cs.sendall(struct.pack(">I", 0x0301))   # SS_RFI_REQUEST
-                        self._need_idr.clear()
-                        last_kf = time.time()
-                        with self._lock:
-                            key = "idr_demand" if demand else "idr_periodic"
-                            self.stat[key] += 1
-                except OSError:
-                    pass
-                finally:
-                    self.stat["ctrl_connected"] = False
-                    try:
-                        cs.close()
-                    except OSError:
-                        pass
-        finally:
+        while self.running:
             try:
-                srv.close()
+                cs, _addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self._ctrl_lock:
+                self._ctrl_clients.append(cs)
+            self.stat["ctrl_connected"] = True
+            print(f"[ctrl] TCP 关键帧通道接入 {_addr[0]}:{_addr[1]}", file=sys.stderr)
+        with self._ctrl_lock:
+            self.stat["ctrl_connected"] = False
+
+    def _send_idr_request(self) -> None:
+        """向手机视频 socket（UDP）+ 任何 TCP 兼容客户端请求一个 IDR。"""
+        if self._ctrl_udp is None:
+            try:
+                self._ctrl_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            except OSError:
+                return
+        peer = self._peer
+        if peer is not None:
+            try:
+                self._ctrl_udp.sendto(self.IDR_REQUEST, peer)
             except OSError:
                 pass
+        with self._ctrl_lock:
+            dead = []
+            for cs in self._ctrl_clients:
+                try:
+                    cs.sendall(self.IDR_REQUEST)
+                except OSError:
+                    dead.append(cs)
+            for cs in dead:
+                self._ctrl_clients.remove(cs)
+                try:
+                    cs.close()
+                except OSError:
+                    pass
+            if not self._ctrl_clients:
+                self.stat["ctrl_connected"] = False
+
+    def _ctrl_loop(self) -> None:
+        last_kf = 0.0
+        while self.running:
+            # 周期兜底 IDR_KEEPALIVE_S；被事件唤醒则立即发
+            self._need_idr.wait(timeout=self.IDR_KEEPALIVE_S)
+            if not self.running:
+                break
+            demand = self._need_idr.is_set()
+            now = time.time()
+            if now - last_kf < self.IDR_MIN_INTERVAL_S:
+                # 限流：IDR 太密会挤掉 P 帧预算，宁可合并这一次请求
+                time.sleep(max(0.0, self.IDR_MIN_INTERVAL_S - (now - last_kf)))
+                continue
+            self._send_idr_request()
+            self._need_idr.clear()
+            last_kf = time.time()
+            with self._lock:
+                key = "idr_demand" if demand else "idr_periodic"
+                self.stat[key] += 1

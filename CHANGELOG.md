@@ -3,34 +3,107 @@
 本文档记录 RobotControl（狼牙视觉）的版本变更。格式遵循
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [0.9.3] — 2026-12-07（数据流中断诊断 + IP 漂移监视）
+## [0.9.3] — 2026-12-07（安全 / 精度 / 并发 / IP 漂移监视 / 上位机下行）
+
+> 本版本合并了两路改动：① 本地修复的数据流中断（IP 漂移）；
+> ② fork（JerryGriffin）的安全/精度/并发加固。
+
+### 数据流中断诊断 + IP 漂移监视（本地）
 
 > 用户反馈「电脑有时接收不到数据流，是不是刚启用了 Watt Toolkit」。
 
-### 诊断结论
-
-**不是 Watt Toolkit 本身**：进程未运行、hosts 干净、系统代理关闭。真正原因是：
+**诊断结论**：不是 Watt Toolkit 本身——进程未运行、hosts 干净、系统代理关闭。真正原因是：
 1. **电脑 WiFi IP 变了**：`10.19.212.157 → 10.19.210.216`（DHCP 重分配）。
    手机 App 里填的还是旧 IP → UDP 包全发到空气，且无任何提示。
 2. **虚拟网卡干扰**：Radmin VPN(26.114.14.3) + 多个 169.254 网卡，
    Watt Toolkit(Steam++) 也会装虚拟网卡，可能改变默认路由出口。
 3. 端口本身正常：47000/48000/49000 都在 `0.0.0.0` 监听，上位机进程健康。
 
-### 修复（上位机）
+修复：新增 `host/netstack/ipwatch.py`（`effective_ip()` 排除回环/169.254/VPN 段，
+`IpWatcher` 后台 2 秒采样）；`window.py` 启动 watcher，IP 变化弹 toast
+「IP 已变更 → 按 0 重扫码」；`hud.py` 顶栏常驻显示「本机 IP」。
+真机联调脚本 `test_usb.bat` 也改用可达 IP 检测，不再列出 VPN/APIPA 干扰项。
 
-- 新增 `host/netstack/ipwatch.py`：
-  - `effective_ip()` 排除回环 / 169.254 / VPN 段（26.x Radmin），只返回真实局域网 IP；
-  - `candidate_ips()` 供二维码下拉框用；
-  - `IpWatcher` 后台线程每 2 秒采样，IP 变化回调通知。
-- `window.py` 启动 watcher，`_tick` 里 poll；IP 一变立刻弹 toast
-  「IP 已变更 → 请按 0 重新扫码」；关闭窗口时停线程。
-- `hud.py` 顶栏右上角常驻显示「本机 IP」，IP 变更时红色提示「IP 已变·按0重扫码」。
-- 实测：当前出口 IP 正确识别为 `10.19.210.216`，VPN/APIPA 均被排除。
+### 安全与构建
 
-### 说明
+### 安全与构建
 
-- 本次仅改上位机 Python，APK 保持 0.9.2（手机端代码未变）。
-- 上位机版本 0.9.2 → 0.9.3。
+- **移除 release 签名口令的明文默认值**：`app/build.gradle.kts` 里
+  `langya.storePassword / langya.keyPassword` 的 fallback 由原来的硬编码口令改成空串。
+  仓库是公开的，把口令写进构建脚本等于公开私钥口令。
+- `signingConfigs.release` 增加校验：只有 **keystore 文件存在 + 两个口令都非空**
+  才绑定签名，否则跳过并打一行提示（未签名的 release 包在真机上装不上，失败要早暴露）。
+- 移除 `lint { checkReleaseBuilds = false; abortOnError = false }` 整块豁免
+  （当初是为 `bridge/DataBridge.kt` 上 AGP lint + K2 的误报开的，文件已删）。
+  以后若仍有单条误报，只按规则号 `disable += "<RuleId>"`。
+
+### 视觉精度
+
+- **动态帧间隔 dt**：`KalmanFilterCV.predict(dtSec)` 按真实时间差重算 F 与 Q；
+  `VisionPipeline` 用 `System.nanoTime()` 量帧间隔（钳位 0.01~0.5s）。
+  改 `detectEveryNFrames` 或相机降帧时，速度/外推不再按错误时基换算（原来 15fps 时会
+  低估速度 33%）。无参 `predict()` 保留兼容。
+- **双目标追踪状态隔离**：新增 `track/TargetTrackRegistry.kt`，高地靶与基地靶各有
+  `age` / `missedFrames` / 卡尔曼实例；某类目标连续 5 帧未命中即 `reset()` 该路，
+  避免切回时带着陈旧协方差被 NIS 误判为离群。
+- **高地靶旋转测距**：`detectHighland` 把组内面板角点投影到目标主轴/副轴取跨度，
+  替代轴对齐外接框（45° 时外接框放大 √2 → 测距偏近 ~29%）。误差从 29~41% 降到 <5%。
+- **面板聚类改为连通分量**：并查集传递聚类（两两距离 < 两面板平均尺寸×3 即连通），
+  修复星形贪心把 2×2 / 线性排布的远端面板拆散导致整靶漏检。
+- **标定参数配置化**：`VisionSettings` 新增并持久化 `hFovDeg`（65°）、
+  `highlandPanelMm`（120）、`baseTargetMm`（150），透传给 `CameraParams` 与两个检测器；
+  `snapshot()` 老键名全保留，只追加 `h_fov_deg / highland_panel_mm / base_target_mm`，
+  远程设置 `applyRemote` 同步支持。
+
+### 性能
+
+- **单次 CLAHE**：高地靶 + 基地靶同开且开启 V 归一化时，只对同一帧跑一次 CLAHE
+  （原来两个检测器各跑一遍，结果逐像素相同，纯浪费一倍 CPU）。
+- **每帧大数组回收**：`VisionCamera.yuv420ToRgb(image, w, h, reuse)` 支持复用缓冲，
+  `ConsoleViewModel` 持有 RGB 缓冲；`VisionPipeline` 的灰度/回填/归一化缓冲按 `w*h`
+  懒分配复用。1080p 下每帧少分配 6MB。
+- **连通域标记去装箱**：`Components.label` 的 flood fill 栈从 `ArrayDeque<Int>`
+  换成 ThreadLocal 复用的原始 `IntArray` 栈，热循环零装箱。
+- **CLAHE 双层循环**：`VNormalize.claheVInPlace` 单层 `while (i<n)` 里的 `i%w`、`i/w`
+  改为 y/x 双层，行常量（ty/ty0/ty1/wy）外提，列块号预算一次。
+
+### 并发与退出
+
+- `UartLink.seq / fragGroup` 改 `AtomicInteger`：调用线程 `sendJson` 与 net-sender 线程
+  并发取号会拿到重复 seq，接收端按 (seq, blockId, shardStart) 去重会把后一包当重放丢掉。
+- `kaLoop / statLoop` 捕获 `InterruptedException` 正常退出，`stop()` 不再刷未捕获异常栈。
+- `UartSlotFramer` 环形缓冲满时丢最旧字节并计入溢出/坏帧统计（原来会静默回绕清零缓冲）。
+- `LaserBridge.superviseJob` 保存并在 `stop()` 取消，反复启停不再叠加监督协程。
+- `CameraStreamer.boostBitrateForIdr` 改复用 `Runnable`：300ms 内连续抬码率时，
+  旧的一次性回调不会提前把码率打回 base。
+- 移除 `CameraStreamer` 里已废弃的 `bridge.TcpChannel` 依赖与 `controlChannel` 字段。
+
+### 上位机（host/spaa）
+
+- **补齐 4 处下行 TODO**：`window.py` 的装填 / 起落架 / 重启 / 断电现在真的下发主控
+  下行帧 `AA 55 | 0x02 | seq | 16×i16 | crc16`（cmd bit2 / bit3·bit4 / bit5 / bit6），
+  经非图传流 `FA 5B` 槽写进 CH343。**重启与断电的长按 3s 门槛保持不变**
+  （抽成 `hold_gate.py` 纯状态机，自测覆盖"单按不触发/到点只触发一次/松开即取消"）。
+- **AuxLink 日志透传**：去掉 `log=lambda msg: None`，最近 64 条链路日志进环形缓冲，
+  `recent_logs()/log_text()` 可读、`on_log` 回调透传，断连/绑定失败不再静默。
+- **VideoReceiver 优雅停机**：`stop()` 置 `running=False` 后先 `_need_idr.set()` 唤醒等待，
+  再关 `_sock / _ctrl_srv / _ctrl_udp`，退出不再卡满 socket/event 超时。
+- **关键帧请求通道对齐**：手机端 `GameStreamSender.runRxLoop` 是在**视频 UDP socket**
+  上收 `00 00 03 01`，而 `rx_video.py` 原来只在 TCP 47000 上等连接（手机从不连它，
+  K 键与丢包补帧实际 100% 失效）。现在 UDP 回发视频源地址为主路径，TCP 监听保留作
+  Moonlight 兼容。
+
+### 训练配置
+
+- `training/data/yolo/dataset.yaml` 的 `path` 从硬编码绝对路径改为 `.`（相对 yaml 所在目录）；
+  `prepare_dataset.py` 生成 yaml 时统一写相对路径。换机器 clone 即可训练。
+
+### 清理
+
+- 删除废弃 `bridge/` 模块（`TcpChannel.kt` / `SerialBridge.kt` / `DataBridge.kt`）、
+  `BridgeActivity.kt`、`activity_bridge.xml` 及其 manifest 声明与控制台入口按钮；
+  `Settings.serialPort / dataPort`（8765/8766）一并移除。
+  LaserBridgeService / NetCore / VisionUdpLink 主链路未改动。
 
 ## [0.9.2] — 2026-12-03（置信度 >100% 修复 + YOLO 训练框架）
 

@@ -71,27 +71,32 @@ app/src/main/java/com/robomaster/control/
 │   ├── MainActivity.kt        # 第一屏：Compose 控制台宿主（横屏平板）
 │   ├── console/               #   控制台：ConsoleScreen / ConsoleViewModel / Controls
 │   ├── theme/                #   浅色 M3 配色、形状、排版、ConsoleMotion
-│   └── BridgeActivity / VisionSettingsActivity  # 二级页（XML 视图）
+│   └── VisionSettingsActivity # 二级页（XML 视图）
 ├── video/               # 图传（CameraStreamer / GameStreamSender / ReedSolomon）
-├── bridge/              # 桥接（TcpChannel / SerialBridge / DataBridge）※旧通道，待随 UI 移除
 ├── comm/                # 通信协议（帧解析 / 状态机）
 ├── net/                 # 非图传网络栈 v1（60B 槽 / 16B 包头 / 5+1 FEC / 双承载 / 配对）
 │                        # 见 NETSTACK.md；LaserBridge 与视觉上行都走这里
+├── laser/               # USB 串口桥（LaserBridge / LaserBridgeService / 协议与聚合）
 ├── vision/              # 视觉（本次新增）
-│   ├── VisionPipeline.kt      # 主管线
-│   ├── VisionCamera.kt        # 独立第二会话（ImageReader + 帧回调 + YUV→RGB）
+│   ├── VisionPipeline.kt      # 主管线（动态 dt / 双目标独立追踪 / 单次 CLAHE）
+│   ├── VisionCamera.kt        # 独立第二会话（ImageReader + 帧回调 + YUV→RGB 复用缓冲）
 │   ├── VisionOverlayView.kt   # 检测结果叠加视图
 │   ├── preprocess/           # Deblur / Smoothing / Deglare / VNormalize
 │   │                         # Gaussian（可分离高斯）/ GuidedFilter（O(1) 导向滤波）
 │   ├── detect/               # Hsv / Morphology / Components / MinAreaRect / TargetDetector
 │   │                         # SubpixelRect（亚像素尺寸）/ Nms（IoU 抑制）
 │   │                         # StructureTensor（λ1/λ2 + 双角平均）
-│   ├── track/                # KalmanFilterCV（NIS 软门控）
+│   ├── track/                # KalmanFilterCV（NIS 软门控 + 动态 dt）
+│   │                         # TargetTrackRegistry（高地/基地各自的 age 与滤波器）
 │   ├── solve/                # Pinhole（测距测角 + 不确定度传播 + 逆方差融合）
 │   ├── decide/               # FireController（弹道 + 置信度门限）
 │   └── nav/                  # Navigation（占位）
 └── ...
 ```
+
+> 旧的 `bridge/`（TcpChannel / SerialBridge / DataBridge）与 `BridgeActivity` 已在
+> v0.9.3 删除：串口透传并入非图传流（`FA 5B` + `LaserBridge`），图传启停在控制台，
+> 8766 数据流2 通道作废。
 
 ## 4. 构建与运行
 
@@ -130,7 +135,32 @@ kotlinc $APP/preprocess/*.kt $APP/detect/*.kt $APP/solve/*.kt \
         $APP/track/*.kt $APP/decide/*.kt $APP/nav/*.kt \
         $T/SelftestMath.kt -include-runtime -d st_math.jar
 java -jar st_math.jar                      # 期望 49/49
+
+# 4) 2026-12 视觉修复 38 项（变帧率 dt / 双目标隔离 / 45° 旋转测距 / 传递聚类 / 单次 CLAHE）
+kotlinc $APP/preprocess/*.kt $APP/detect/*.kt $APP/solve/Pinhole.kt \
+        $APP/track/*.kt $APP/decide/*.kt $APP/nav/*.kt \
+        $T/SelftestVisionFix.kt -include-runtime -d st_vision.jar
+java -jar st_vision.jar                    # 期望 38/38
+
+# 5) 非图传流 + 环形缓冲溢出保护 + 并发取号 43 项
+APP2=app/src/main/java/com/robomaster/control
+kotlinc $APP2/net/NetProto.kt $APP2/net/PacketCodec.kt $APP2/net/FecBlock.kt \
+        $APP2/net/UartSlot.kt $APP2/net/UartSlotFramer.kt $APP2/net/UartLink.kt \
+        $APP2/laser/LaserProtocol.kt $APP2/video/ReedSolomon.kt \
+        app/src/test/java/com/robomaster/control/net/SelftestNet.kt \
+        -include-runtime -d st_net.jar
+java -jar st_net.jar                       # 期望 43/43
+
+# 6) 激光 + 主控混合帧协议 16 项
+kotlinc $APP2/laser/LaserProtocol.kt $APP2/laser/LaserStreamFramer.kt \
+        $APP2/laser/LaserFec.kt $APP2/laser/RobotSlots.kt $APP2/video/ReedSolomon.kt \
+        app/src/test/java/com/robomaster/control/laser/SelftestLaser.kt \
+        -include-runtime -d st_laser.jar
+java -jar st_laser.jar                     # 期望 16/16
 ```
+
+> 上位机 Python 侧：`cd host && python -m netstack.selftest`（38 项）、
+> `python -m spaa.selftest`（90 项）。
 
 > Windows 控制台是 GBK：`java -jar xx.jar > out.txt 2>&1 && iconv -f GBK -t UTF-8 out.txt`
 

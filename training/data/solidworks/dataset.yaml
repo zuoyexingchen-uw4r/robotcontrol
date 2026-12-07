@@ -1,4 +1,6 @@
-path: C:/Users/11603/cvplus/CVplus/langya-vision/training/data/solidworks
+# 阶段 1（SolidWorks 合成图）数据集配置：路径一律相对 dataset.yaml 所在目录，
+# 任意机器 clone 后可直接训练（绝对路径会让换机训练第一行就失败）。
+path: .
 train: images/train
 val: images/val
 names:

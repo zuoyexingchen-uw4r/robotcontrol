@@ -1,6 +1,7 @@
 package com.robomaster.control.vision.decide
 
 import com.robomaster.control.vision.solve.Pinhole
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -14,7 +15,7 @@ import kotlin.math.roundToInt
  * 3. **开火决策**：角度误差在容差内 + 距离在有效射程内 → 允许击发
  * 4. **红外雷达融合**：接口预留（雷达测距校正视觉测距，抗视觉失效）
  *
- * 输出通道：经 SerialBridge → CH343 → 下位机（ESP32-S3）。
+ * 输出通道：`NetCore.uartWriter`（当前 USB 持有者 = LaserBridge）→ CH343 → 下位机（ESP32-S3）。
  * 协议帧格式见 PROTOCOL.md（串口桥接部分）。
  *
  * ⚠️ 当前为框架实现：弹道参数为估值，需实机标定；
@@ -45,7 +46,19 @@ object FireController {
         val radarWeight: Double = 0.0    // 融合中雷达的权重（0=纯视觉）
     )
 
-    private var lastFireTime = 0L
+    /**
+     * 上次击发时刻（ms）。
+     *
+     * 用 [AtomicLong] 而不是普通 Long：视觉管线在 `vision-camera` 后台线程算，
+     * 而 [resetCooldown] 可能被主线程（停止/重启推流）调用；两个线程同时读改写
+     * 一个普通 Long 会出现"写完丢失"，冷却窗就可能被意外重置成 0 → 连发。
+     */
+    private val lastFireTime = AtomicLong(0L)
+
+    /** 清空冷却窗（视觉管线重启时调用）：让重启后的第一帧就能按容差击发 */
+    fun resetCooldown() {
+        lastFireTime.set(0L)
+    }
 
     /**
      * 生成开火指令。
@@ -115,13 +128,23 @@ object FireController {
         // 不是判 pitchTotal——后者含弹道补偿（前馈量，6000mm 处约 3°），
         // 拿补偿后的绝对角去比 1.5° 容差会永远超差。
         val angleOk = abs(yawDeg) < b.yawToleranceDeg && abs(pitchDeg) < b.pitchToleranceDeg
-        val cooled = nowMs - lastFireTime >= b.fireCooldownMs
+        val last = lastFireTime.get()
+        val cooled = nowMs - last >= b.fireCooldownMs
         val shouldFire = angleOk && cooled
-        if (shouldFire) lastFireTime = nowMs
+        if (shouldFire) lastFireTime.set(nowMs)
 
+        // 日志要和判据对齐：容差比的是**未补偿**的 pitchDeg，所以这里必须先打
+        // pitchDeg，再把补偿角作为附加信息带出来。老版本打的是 pitchTotal，
+        // 现场看到 "角度超差 pitch=3.2" 会觉得莫名其妙——判 1.5° 容差时它其实
+        // 只有 0.2°，超差的只是补偿量，而补偿量本来就该接近 3°。
         val reason = when {
-            !angleOk -> "角度超差 yaw=%.1f pitch=%.1f".format(yawDeg, pitchTotal)
-            !cooled -> "冷却中"
+            !angleOk -> "角度超差 yaw=%.1f° pitch=%.1f°（容差 %.1f°/%.1f°，弹道补偿 %+.2f° → 枪口 %.1f°）"
+                .format(
+                    yawDeg, pitchDeg,
+                    b.yawToleranceDeg, b.pitchToleranceDeg,
+                    comp, pitchTotal
+                )
+            !cooled -> "冷却中（距上次击发 %dms < %dms）".format(nowMs - last, b.fireCooldownMs)
             else -> "允许击发 d=%.0fmm±%.0fmm v=%.1fm/s 雷达权重%.0f%%"
                 .format(dist, sigma, v, fused.radarWeight * 100)
         }

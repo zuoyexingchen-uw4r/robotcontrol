@@ -21,7 +21,11 @@ DEFAULTS: dict = {
     "config_version": CONFIG_VERSION,
     # ── 图传（手机 CameraStreamer → 本机）──
     "video_port": 47000,          # UDP 视频（与图传控制同号，UDP/TCP 不冲突）
-    "ctrl_port": 47000,           # TCP 关键帧请求（本机监听）
+    # 关键帧请求：**主路径是 UDP**，把 4B `00 00 03 01` 发回最近一次视频包的源地址
+    # （手机 GameStreamSender.runRxLoop 就在视频 socket 上等这个包，不监听任何端口）。
+    # 这个 ctrl_port 只用于可选的 TCP 兼容通道（Moonlight/Sunshine 风格客户端会主动连），
+    # 手机端并不连它。见 rx_video.py 顶部"协议对齐"注释。
+    "ctrl_port": 47000,
     "codec": "h264",              # h264 | hevc
     "decode_w": 1280,             # 解码输出尺寸（与手机推流一致最省）
     "decode_h": 720,

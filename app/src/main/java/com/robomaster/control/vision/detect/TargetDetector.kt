@@ -3,7 +3,6 @@ package com.robomaster.control.vision.detect
 import com.robomaster.control.vision.preprocess.VNormalize
 import com.robomaster.control.vision.solve.Pinhole
 import kotlin.math.abs
-import kotlin.math.PI
 
 /**
  * 目标检测主管线（纯 Kotlin，无 OpenCV）。
@@ -40,11 +39,25 @@ import kotlin.math.PI
  */
 object TargetDetector {
 
-    /** 相机参数 */
+    /**
+     * 相机参数。
+     *
+     * 三个几何量都做成可调并**随设置页持久化**（[com.robomaster.control.ui.VisionSettings]）：
+     * 换手机、换镜头、或者裁判给的靶标尺寸跟规则版本不一致时，只要改数字，
+     * 不用重新编译。默认值仍是「典型手机广角 + 规则书尺寸」的估值。
+     *
+     * @param hFovDeg 水平视场角（度），焦距 focalPx 由它换算
+     * @param highlandPanelMm 高地靶单块面板边长（mm）
+     * @param baseTargetMm 基地靶圆靶直径（mm）
+     * @param focalPx 焦距（像素）；不传则按 hFovDeg 换算（棋盘格标定后可直接给实测值）
+     */
     data class CameraParams(
         val imageWidth: Int,
         val imageHeight: Int,
-        val focalPx: Double = Pinhole.focalFromFov(imageWidth, 65.0)
+        val hFovDeg: Double = DEFAULT_HFOV_DEG,
+        val highlandPanelMm: Double = DEFAULT_HIGHLAND_PANEL_MM,
+        val baseTargetMm: Double = DEFAULT_BASE_TARGET_MM,
+        val focalPx: Double = Pinhole.focalFromFov(imageWidth, hFovDeg)
     )
 
     /** 检测到的目标 */
@@ -62,14 +75,31 @@ object TargetDetector {
         enum class Type { HIGHLAND, BASE }
     }
 
-    // 目标物理尺寸（mm，规则已知）
-    private const val HIGHLAND_PANEL_MM = 120.0   // 高地靶面板边长（估值，待实测标定）
-    private const val BASE_TARGET_MM = 150.0      // 基地靶直径（估值，待实测标定）
+    // 几何参数默认值（估值，待实测标定；可经 [CameraParams] 覆盖）
+    const val DEFAULT_HFOV_DEG = 65.0
+    const val DEFAULT_HIGHLAND_PANEL_MM = 120.0
+    const val DEFAULT_BASE_TARGET_MM = 150.0
 
     // ─────────── 几何判据（公开数据评测后维持，但改用旋转矩形计算）───────────
     private const val RECTNESS_MIN = 0.55   // 矩形度阈值（area / 最小外接矩形面积）
     private const val ASPECT_TOL = 0.4      // 圆形度判据的宽高比容差
     private const val FILL_MIN = 0.55       // 圆形度（填充比）阈值
+
+    /** 聚类邻接判据：两面板间距 < 两面板平均尺寸 × 该系数即连通 */
+    private const val NEIGHBOR_SIZE_FACTOR = 3.0
+
+    /**
+     * 本帧是否应该在调用检测器之前**统一做一次** V 通道 CLAHE。
+     *
+     * 两个检测器各自都带 `normalizeV` 入口，同时开启时会对同一帧做两遍全图
+     * CLAHE（640×480 约 2×15ms）。调用方先按本函数归一化一次，再把
+     * `normalizeV = false` 传给两个检测器即可，结果逐像素相同。
+     */
+    fun planPreNormalize(
+        highlandEnabled: Boolean,
+        baseEnabled: Boolean,
+        normalizeV: Boolean
+    ): Boolean = normalizeV && highlandEnabled && baseEnabled
 
     /**
      * 高地靶检测：绿色面板 → 几何过滤 → 4 面板聚类。
@@ -78,10 +108,12 @@ object TargetDetector {
      * 且多个面板在空间上聚集（2×2 或线性排列）。
      *
      * @param normalizeV 是否先做 V 通道 CLAHE 归一化（默认 true，暗光必须开）
+     * @param panelMm 单块面板边长（mm）；默认取 [CameraParams.highlandPanelMm]
      */
     fun detectHighland(
         rgb: ByteArray, w: Int, h: Int, cam: CameraParams,
-        normalizeV: Boolean = true
+        normalizeV: Boolean = true,
+        panelMm: Double = cam.highlandPanelMm
     ): List<Target> {
         val img = if (normalizeV) VNormalize.claheVCopy(rgb, w, h) else rgb
         val mask = Hsv.greenMask(img, w, h)
@@ -105,7 +137,7 @@ object TargetDetector {
         }
         if (panels.isEmpty()) return emptyList()
 
-        // 空间聚类：面板中心互相靠近（间距 < 平均尺寸的 3 倍）归为一组
+        // 空间聚类：面板中心互相靠近（间距 < 两面板平均尺寸的 3 倍）归为一组
         val groups = clusterPanels(panels)
         val targets = ArrayList<Target>()
         for (g in groups) {
@@ -115,29 +147,43 @@ object TargetDetector {
             for (b in g) { sx += b.cx; sy += b.cy }
             val cx = sx / g.size
             val cy = sy / g.size
-            // 组尺寸（所有面板最小外接矩形四角点并集的轴对齐范围）
-            var minX = Double.MAX_VALUE; var minY = Double.MAX_VALUE
-            var maxX = -Double.MAX_VALUE; var maxY = -Double.MAX_VALUE
-            for (b in g) {
-                val rect = rectMap[b.label] ?: continue
-                forEachCorner(rect) { x, y ->
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
-            }
-            if (minX > maxX || minY > maxY) continue
-            val pixelSize = maxOf(maxX - minX, maxY - minY)
-            val dist = Pinhole.distance(pixelSize, HIGHLAND_PANEL_MM * 2, cam.focalPx)
-            val dx = cx - w / 2.0
-            val dy = cy - h / 2.0
-            val (yaw, pitch) = Pinhole.angles(dx, dy, cam.focalPx)
             // 组朝向：面板长边方向的双角平均（§7.5.3，角度是周期量，不能算术平均）
             val angles = DoubleArray(g.size) { i ->
                 rectMap[g[i].label]?.angleDeg ?: 0.0
             }
             val orient = StructureTensor.meanOrientationPeriodPi(angles)
+            // ── 组尺寸：沿**目标自身主轴**投影，而不是轴对齐外接框 ──
+            // 轴对齐框取 max(Δx, Δy)：4 面板整体转 45° 时，同一个靶的 Δx、Δy 都会被
+            // 放大到 √2 倍，测距随之系统性偏近 41%（d = f·W/p，p 偏大 → d 偏小）。
+            // 把角点投到 (cosθ, sinθ) / (-sinθ, cosθ) 上再取跨度，等于在目标自己的
+            // 坐标系里量尺寸，与旋转角无关。
+            val orientRad = Math.toRadians(orient)
+            val ux = Math.cos(orientRad); val uy = Math.sin(orientRad)
+            val vx = -uy; val vy = ux
+            var minU = Double.MAX_VALUE; var maxU = -Double.MAX_VALUE
+            var minV = Double.MAX_VALUE; var maxV = -Double.MAX_VALUE
+            var corners = 0
+            for (b in g) {
+                val rect = rectMap[b.label] ?: continue
+                forEachCorner(rect) { x, y ->
+                    val pxc = x - cx; val pyc = y - cy
+                    val u = pxc * ux + pyc * uy
+                    val v = pxc * vx + pyc * vy
+                    if (u < minU) minU = u
+                    if (u > maxU) maxU = u
+                    if (v < minV) minV = v
+                    if (v > maxV) maxV = v
+                    corners++
+                }
+            }
+            if (corners == 0) continue
+            val pixelSize = maxOf(maxU - minU, maxV - minV)
+            if (pixelSize <= 0) continue
+            // 一组 2×2 面板横跨两块面板边长，所以真实尺寸按 panelMm×2 计
+            val dist = Pinhole.distance(pixelSize, panelMm * 2, cam.focalPx)
+            val dx = cx - w / 2.0
+            val dy = cy - h / 2.0
+            val (yaw, pitch) = Pinhole.angles(dx, dy, cam.focalPx)
             targets.add(Target(
                 type = Target.Type.HIGHLAND,
                 cx = cx, cy = cy,
@@ -161,10 +207,12 @@ object TargetDetector {
      * 会被圆形度判据误拒，闭运算可合并碎片、填补孔洞。
      *
      * @param normalizeV 是否先做 V 通道 CLAHE 归一化（默认 true）
+     * @param targetMm 圆靶直径（mm）；默认取 [CameraParams.baseTargetMm]
      */
     fun detectBase(
         rgb: ByteArray, w: Int, h: Int, cam: CameraParams,
-        normalizeV: Boolean = true
+        normalizeV: Boolean = true,
+        targetMm: Double = cam.baseTargetMm
     ): List<Target> {
         val img = if (normalizeV) VNormalize.claheVCopy(rgb, w, h) else rgb
         val mask = Hsv.redMask(img, w, h)
@@ -186,7 +234,7 @@ object TargetDetector {
                 // 亚像素精定位（§10.4）：圆靶两条边都是强梯度，长/宽都可信，取均值降噪
                 val rect = SubpixelRect.refine(img, w, h, rect0)
                 val pixelSize = (rect.length + rect.width) / 2.0
-                val dist = Pinhole.distance(pixelSize, BASE_TARGET_MM, cam.focalPx)
+                val dist = Pinhole.distance(pixelSize, targetMm, cam.focalPx)
                 val dx = rect.cx - w / 2.0
                 val dy = rect.cy - h / 2.0
                 val (yaw, pitch) = Pinhole.angles(dx, dy, cam.focalPx)
@@ -204,29 +252,55 @@ object TargetDetector {
         return Nms.greedy(targets, Nms.DEFAULT_IOU, { it.confidence }, ::boxOf)
     }
 
-    /** 面板空间聚类（简单贪心：距离近的归一组） */
+    /**
+     * 面板空间聚类：**连通分量（并查集）传递聚类**，不是"以首个种子画圆"。
+     *
+     * 老实现是星形贪心：每个未分配面板当种子，只把**离种子本身**够近的面板收进来。
+     * 一旦靶面在画面里拉开（例如 2×2 排布、或线性排在一条斜线上的 4 块板），
+     * 第 3、4 块到第 1 块的距离就超过了 3 倍面板尺寸 —— 它们落进另一组，
+     * 每组只有 1~2 块面板，被 `g.size < 2` 丢掉，整靶漏检。
+     *
+     * 改成"两两距离 < 两面板平均尺寸 × [NEIGHBOR_SIZE_FACTOR] 即连边"，
+     * 再用并查集取连通分量：只要链条上相邻的两块够近，整串就归一组。
+     * 判据与老实现同量纲（尺寸倍数），不引入新的调参。
+     */
     private fun clusterPanels(panels: List<Components.Blob>): List<List<Components.Blob>> {
-        val groups = ArrayList<MutableList<Components.Blob>>()
-        val assigned = BooleanArray(panels.size)
-        for (i in panels.indices) {
-            if (assigned[i]) continue
-            val g = ArrayList<Components.Blob>()
-            g.add(panels[i])
-            assigned[i] = true
-            val avgSize = (panels[i].width + panels[i].height) / 2.0
-            val maxDist = avgSize * 3.0
-            for (j in i + 1 until panels.size) {
-                if (assigned[j]) continue
+        val n = panels.size
+        if (n == 0) return emptyList()
+        if (n == 1) return listOf(panels.toList())
+
+        val parent = IntArray(n) { it }
+        fun find(a0: Int): Int {
+            var a = a0
+            while (parent[a] != a) {
+                parent[a] = parent[parent[a]]   // 路径减半
+                a = parent[a]
+            }
+            return a
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+
+        for (i in 0 until n) {
+            for (j in i + 1 until n) {
+                val si = (panels[i].width + panels[i].height) / 2.0
+                val sj = (panels[j].width + panels[j].height) / 2.0
+                val maxDist = (si + sj) / 2.0 * NEIGHBOR_SIZE_FACTOR
                 val dx = panels[j].cx - panels[i].cx
                 val dy = panels[j].cy - panels[i].cy
-                if (Math.hypot(dx, dy) < maxDist) {
-                    g.add(panels[j])
-                    assigned[j] = true
-                }
+                if (dx * dx + dy * dy < maxDist * maxDist) union(i, j)
             }
-            groups.add(g)
         }
-        return groups
+
+        // 按根聚合；LinkedHashMap 保证组内顺序仍是"面积降序"（panels 已排序）
+        val groups = LinkedHashMap<Int, MutableList<Components.Blob>>()
+        for (i in 0 until n) {
+            groups.getOrPut(find(i)) { ArrayList(4) }.add(panels[i])
+        }
+        return groups.values.toList()
     }
 
     /** 取 blob 的最小外接矩形（旋转卡壳）；像素被截断（巨型连通域）时返回 null */

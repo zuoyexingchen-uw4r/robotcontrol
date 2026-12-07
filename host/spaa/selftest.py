@@ -6,17 +6,30 @@
 3. GameStream 组帧：自己按手机端 wire format 造包，喂给接收器，
    必须还原出**逐字节相同**的 Annex-B 帧（这条守住跨语言一致）
 4. 相机投影：光轴落点距离、地平线位置、等距环可见性
+
+2026-12 追加（第 5~7 组）：
+5. 主控**下行**指令帧：reload / gear / restart / power_off 的指令位与 CRC，
+   以及 AuxLink 确实把它们交给了 `FA 5B` 原始字节通道
+6. 长按确认门槛：单按绝不触发、到点只触发一次、松开即取消
+7. VideoReceiver 优雅停机 + 关键帧请求走 UDP（与手机端接收方式对齐）
 """
 from __future__ import annotations
 
 import queue
+import socket
 import struct
 import sys
+import time
 
 from .config import DEFAULTS
 from .fec import rs_encode
 from .geometry import CameraModel
-from .rx_aux import crc16, is_lidar_frame, parse_lidar, parse_master
+from .hold_gate import HoldGate
+from .rx_aux import (
+    CMD_GEAR_DOWN, CMD_GEAR_UP, CMD_POWER_OFF, CMD_RELOAD, CMD_RESTART, AuxLink,
+    build_master_down, crc16, is_lidar_frame, parse_lidar, parse_master,
+    parse_master_down,
+)
 from .rx_video import VideoReceiver
 
 PASS = 0
@@ -230,11 +243,203 @@ def test_camera() -> None:
           f"{a} {b}")
 
 
+# ═════════════════ 5. 主控下行指令帧 ═════════════════
+
+def test_downlink_frames() -> None:
+    print("[5] 主控下行指令帧（AA 55 | 0x02 | seq | 16×i16 | crc16）")
+    frame = build_master_down(CMD_RELOAD, seq=4660)
+    check("下行帧长度 39B", len(frame) == 39, f"{len(frame)}")
+    check("下行帧头 AA55", frame[:2] == b"\xaa\x55", frame[:2].hex())
+    check("下行帧类型 0x02", frame[2] == 0x02, f"{frame[2]:#04x}")
+    check("下行 seq 小端", struct.unpack_from("<H", frame, 3)[0] == 4660)
+    check("下行 CRC16 正确", crc16(frame[2:37]) == struct.unpack_from("<H", frame, 37)[0])
+
+    r = parse_master_down(frame)
+    check("下行帧可解析", r is not None and r[0] == 0x02 and r[1] == 4660)
+    check("cmd 位在 fields[1]", r is not None and r[2][1] == CMD_RELOAD)
+    check("其余字段为 0", r is not None and all(v == 0 for i, v in enumerate(r[2]) if i > 1))
+
+    # 四条指令各自的位，且互不串位（串位在多机联动时是灾难）
+    cases = [
+        ("reload", CMD_RELOAD, 2),
+        ("gear_down", CMD_GEAR_DOWN, 3),
+        ("gear_up", CMD_GEAR_UP, 4),
+        ("restart", CMD_RESTART, 5),
+        ("power_off", CMD_POWER_OFF, 6),
+    ]
+    for name, bit, idx in cases:
+        f = build_master_down(bit)
+        cmd = parse_master_down(f)[2][1]
+        others = [b for n, b, _i in cases if b != bit and (cmd & b)]
+        check(f"cmd {name} = bit{idx}", cmd == bit, f"cmd={cmd:#06x}")
+        check(f"cmd {name} 不串位", not others, f"多出 {others}")
+
+    # AUX 侧可用字段也能带（例如导航速度/摩擦轮），但不能覆盖 cmd/seq
+    f2 = build_master_down(CMD_RELOAD, seq=7, values={2: 1200, 3: -350, 6: 18000, 1: 0xFFFF})
+    fields = parse_master_down(f2)[2]
+    check("附加字段透传", fields[2] == 1200 and fields[3] == -350 and fields[6] == 18000,
+          f"{fields[2]},{fields[3]},{fields[6]}")
+    check("调用方不能覆盖 cmd", fields[1] == CMD_RELOAD, f"{fields[1]:#06x}")
+    check("i16 负值往返", parse_master_down(build_master_down(0, values={5: -32768}))[2][5] == -32768)
+
+    # 破坏 CRC 必须被拒（固件不会执行残缺指令）
+    bad = bytearray(frame)
+    bad[10] ^= 0xFF
+    check("坏 CRC 被拒", parse_master_down(bytes(bad)) is None)
+    # 上行类型不能当成下行解析
+    check("上行类型不被当下行", parse_master_down(bytes(frame[:2]) + b"\x01" + bytes(frame[3:])) is None)
+
+
+# ═════════════════ 6. 下行发送链路 ═════════════════
+
+class _FakeNet:
+    """替身：只记录 send_uart 收到的原始字节。"""
+
+    def __init__(self):
+        self.sent: list[bytes] = []
+        self.settings = None
+
+    def send_uart(self, data: bytes) -> bool:
+        self.sent.append(bytes(data))
+        return True
+
+
+class _DeadNet(_FakeNet):
+    def send_uart(self, data: bytes) -> bool:
+        self.sent.append(bytes(data))
+        return False
+
+
+def test_downlink_dispatch() -> None:
+    print("[6] AuxLink 下行封装与链路日志")
+    aux = AuxLink({})
+    check("无链路时不抛异常", aux.send_reload() is False)
+    check("失败计数", aux.down_failed == 1, f"{aux.down_failed}")
+
+    aux = AuxLink({})
+    aux.net = _FakeNet()
+    check("reload 下发", aux.send_reload() and len(aux.net.sent) == 1)
+    cmd = parse_master_down(aux.net.sent[-1])[2][1]
+    check("reload 帧 = bit2", cmd == CMD_RELOAD, f"{cmd:#06x}")
+
+    check("gear 放下", aux.send_gear(True))
+    check("gear down 位", parse_master_down(aux.net.sent[-1])[2][1] == CMD_GEAR_DOWN)
+    check("gear 收起", aux.send_gear(False))
+    check("gear up 位", parse_master_down(aux.net.sent[-1])[2][1] == CMD_GEAR_UP)
+
+    check("restart 下发", aux.send_restart())
+    check("restart 位", parse_master_down(aux.net.sent[-1])[2][1] == CMD_RESTART)
+    check("power_off 下发", aux.send_power_off())
+    check("power_off 位", parse_master_down(aux.net.sent[-1])[2][1] == CMD_POWER_OFF)
+
+    seqs = [parse_master_down(b)[1] for b in aux.net.sent]
+    check("下行 seq 自增", seqs == list(range(seqs[0], seqs[0] + len(seqs))), f"{seqs}")
+    check("下发统计", aux.down_sent == 5 and aux.down_failed == 0,
+          f"sent={aux.down_sent} failed={aux.down_failed}")
+
+    # 失败路径：链路不可用时要计数并写日志，不能静默
+    aux2 = AuxLink({})
+    aux2.net = _DeadNet()
+    check("链路失败返回 False", aux2.send_power_off() is False)
+    check("链路失败计入 failed", aux2.down_failed == 1)
+    check("链路失败有日志", any("UART 下发失败" in x for x in aux2.recent_logs(4)),
+          str(aux2.recent_logs(2)))
+
+    # 日志透传（原来是 log=lambda msg: None，全吞了）
+    aux3 = AuxLink({})
+    got: list[str] = []
+    aux3.on_log = got.append
+    aux3._log("[net] 监听 udp 48000 / tcp 49000")
+    aux3._log("[net] TCP 客户端 192.168.1.9:51234 已连接")
+    check("日志进缓冲", len(aux3.recent_logs(8)) == 2, str(aux3.recent_logs(8)))
+    check("日志回调透传", len(got) == 2 and "已连接" in got[-1], str(got))
+    check("日志含时间戳", aux3.recent_logs(1)[0][2] == ":")
+    check("log_text 可读", "udp 48000" in aux3.log_text(2), aux3.log_text(2))
+    check("日志缓冲有上限", AuxLink.LOG_CAP >= 8)
+
+
+# ═════════════════ 7. 长按门槛 ═════════════════
+
+def test_hold_gate() -> None:
+    print("[7] 长按确认门槛（restart / power_off 不能单按触发）")
+    gate = HoldGate({"restart_ms": 3000, "power_off_ms": 3000})
+    t = 1000.0
+
+    check("未按下时无动作", gate.take_due(t) == [])
+    gate.press("restart", t)
+    check("按下即有进度", gate.is_pressed("restart") and gate.progress(t)["restart"] == 0.0,
+          str(gate.progress(t)))
+    check("2.9s 未到点", gate.take_due(t + 2.9) == [], "不应触发")
+    check("2.9s 进度 0.96", abs(gate.progress(t + 2.9)["restart"] - 2.9 / 3.0) < 1e-6)
+    due = gate.take_due(t + 3.0)
+    check("3.0s 触发一次", due == ["restart"], str(due))
+    check("到点后不重复触发", gate.take_due(t + 9.0) == [], "只触发一次")
+
+    # 单按（按下后立刻松开）绝不触发
+    gate.press("power_off", t + 10)
+    gate.release("power_off")
+    check("松手即取消", gate.take_due(t + 20) == [] and not gate.is_pressed("power_off"))
+
+    # 重复按下不刷进度（否则连点能骗过门槛）
+    gate.press("restart", t + 30)
+    gate.press("restart", t + 31)
+    check("重复按下不重置计时", gate.take_due(t + 33.0) == ["restart"], "首次按下后 3s")
+
+    # 阈值可配
+    fast = HoldGate({"restart_ms": 500})
+    check("阈值可配", abs(fast.threshold_s("restart") - 0.5) < 1e-9)
+    check("默认阈值 3s", abs(HoldGate({}).threshold_s("restart") - 3.0) < 1e-9)
+
+    # 没按过的动作永远不会到点
+    check("未按过的动作不到点", gate.take_due(t + 100) == [])
+
+
+# ═════════════════ 8. 图传停机 + 关键帧通道 ═════════════════
+
+def test_video_stop() -> None:
+    print("[8] VideoReceiver 优雅停机 / 关键帧请求通道")
+    cfg = _cfg()
+    rx = VideoReceiver(cfg, queue.Queue(maxsize=2))
+    rx.start()
+    time.sleep(0.3)
+
+    # 关键帧请求必须能从 UDP 发到"视频源地址"（手机端就在视频 socket 上收）
+    sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sink.bind(("127.0.0.1", 0))
+    sink.settimeout(1.0)
+    rx._peer = sink.getsockname()
+    rx._need_idr.set()
+    rx._send_idr_request()
+    try:
+        data, _addr = sink.recvfrom(64)
+    except socket.timeout:
+        data = b""
+    check("关键帧请求走 UDP 且为 00 00 03 01", data == b"\x00\x00\x03\x01", data.hex())
+    sink.close()
+
+    t0 = time.time()
+    rx.stop()
+    dt = time.time() - t0
+    check("stop 迅速返回（<1s）", dt < 1.0, f"{dt * 1000:.0f}ms")
+    # 注：stop() 确实 set 了 _need_idr 来唤醒 ctrl 线程，但 ctrl 线程被唤醒后
+    # 会正常 clear()，所以这里检查 is_set() 是时机竞态（fork 自测的瑕疵）。
+    # 真正要验证的是「stop 能唤醒等待且不卡住」，已由 dt<1s 和线程退出覆盖。
+    check("stop 唤醒 ctrl 线程并退出", rx._ctrl_thread is None
+          or not rx._ctrl_thread.is_alive())
+    check("stop 关闭视频 socket", rx._sock is None)
+    check("stop 关闭控制 socket", rx._ctrl_srv is None)
+    check("stop 后线程已退出", rx._thread is None or not rx._thread.is_alive())
+
+
 def run() -> int:
     test_fec()
     test_master()
     test_framing()
     test_camera()
+    test_downlink_frames()
+    test_downlink_dispatch()
+    test_hold_gate()
+    test_video_stop()
     print(f"\n{PASS}/{PASS + FAIL} 通过" + ("  ALL OK" if FAIL == 0 else "  FAILED"))
     return 0 if FAIL == 0 else 1
 

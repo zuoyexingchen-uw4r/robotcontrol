@@ -35,7 +35,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Refresh
@@ -94,7 +93,6 @@ import kotlinx.coroutines.launch
 fun ConsoleScreen(
     vm: ConsoleViewModel,
     onOpenVisionSettings: () -> Unit,
-    onOpenBridge: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onLockScreen: () -> Unit,
     onExit: () -> Unit = {},
@@ -147,7 +145,6 @@ fun ConsoleScreen(
                     state = state,
                     onToggleStream = vm::toggleStream,
                     onOpenVisionSettings = onOpenVisionSettings,
-                    onOpenBridge = onOpenBridge,
                 )
 
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -622,7 +619,7 @@ private fun ForceSerialButton(state: ConsoleState, vm: ConsoleViewModel, modifie
         label = if (state.forceSerial) "强制接管中" else "强制接管串口",
         onClick = {
             vm.toggleForceSerial(!state.forceSerial)
-            if (!state.laserRunning) vm.startSerialBridge()
+            if (!state.laserRunning) vm.startLaserBridge()
         },
         icon = Icons.Rounded.Add,
         kind = if (state.forceSerial) ConsoleButtonKind.Tonal else ConsoleButtonKind.Filled,
@@ -632,13 +629,12 @@ private fun ForceSerialButton(state: ConsoleState, vm: ConsoleViewModel, modifie
 
 // ───────────────────────── 顶栏 / 面板 / 对话框 ─────────────────────────
 
-/** 紧凑顶栏（44dp）：标题 + 状态胶囊 + 图传开关 + 两个二级页入口 */
+/** 紧凑顶栏（44dp）：标题 + 状态胶囊 + 图传开关 + 视觉设置入口 */
 @Composable
 private fun ConsoleTopBar(
     state: ConsoleState,
     onToggleStream: () -> Unit,
     onOpenVisionSettings: () -> Unit,
-    onOpenBridge: () -> Unit,
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(
@@ -675,9 +671,6 @@ private fun ConsoleTopBar(
             )
             IconButton(onClick = onOpenVisionSettings, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Rounded.Settings, contentDescription = "视觉设置", modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = onOpenBridge, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Rounded.Build, contentDescription = "桥接控制台", modifier = Modifier.size(20.dp))
             }
         }
     }

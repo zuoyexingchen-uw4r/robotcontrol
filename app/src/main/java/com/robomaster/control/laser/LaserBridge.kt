@@ -57,6 +57,19 @@ class LaserBridge(
     private var link: UartLink? = null
     private var usbJob: Job? = null
 
+    /**
+     * USB 监督协程。
+     *
+     * 必须留句柄：`scope.launch { superviseUsb() }` 的返回值原来是直接丢掉的，
+     * 而 superviseUsb() 是 `while (running)` 的死循环 + 挂起点。stop() 把 running
+     * 置 false 之后，如果这一轮正挂在 `state.filter{}.first()` 或 `delay()` 上，
+     * 协程会一直挂到下一次状态变化才醒来退出；而 start() 又会再起一个。
+     * 反复启停（控制台的"重连"就是 stop→start）就会叠加多个监督协程，
+     * 同时调 transport.connect() —— 表现为偶发的 IllegalStateException 闪退
+     * 或 USB 句柄泄漏。这里保存句柄并在 stop() 里显式 cancel + 置空。
+     */
+    private var superviseJob: Job? = null
+
     val connected: Boolean get() = transport.state.value is ConnState.Connected
 
     fun start() {
@@ -91,12 +104,14 @@ class LaserBridge(
         usbJob = scope.launch(Dispatchers.IO) {
             transport.incoming.collect { onUsbBytes(it) }
         }
-        scope.launch { superviseUsb() }
+        superviseJob = scope.launch { superviseUsb() }
         onLog("[激光] 已接入非图传流（${l.snapshot().mode}，batch=${l.batch} replay=${l.replay}）")
     }
 
     fun stop() {
         running = false
+        superviseJob?.cancel()
+        superviseJob = null
         usbJob?.cancel()
         usbJob = null
         link?.onSlot = null

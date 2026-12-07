@@ -16,9 +16,16 @@ fun ksProp(key: String, fallback: String): String =
         ?: (project.findProperty(key) as String?)?.takeIf { it.isNotBlank() }
         ?: fallback
 val ksFile: String = ksProp("langya.storeFile", "keystore/langya-release.jks")
-val ksStorePass: String = ksProp("langya.storePassword", "langya2026")
+// 口令没有任何默认值：仓库是公开的，把默认口令写在这里等于把私钥口令公开。
+// 只在 local.properties（已 gitignore）或 -Plangya.storePassword=… / gradle.properties
+// 里显式提供时才算"配置了签名"。
+val ksStorePass: String = ksProp("langya.storePassword", "")
 val ksKeyAlias: String = ksProp("langya.keyAlias", "langya")
-val ksKeyPass: String = ksProp("langya.keyPassword", "langya2026")
+val ksKeyPass: String = ksProp("langya.keyPassword", "")
+
+/** 只有 keystore 真实存在且两个口令都非空时才允许绑定 release 签名。 */
+val ksReady: Boolean = rootProject.file(ksFile).exists() &&
+    ksStorePass.isNotEmpty() && ksKeyPass.isNotEmpty()
 
 android {
     namespace = "com.robomaster.control"
@@ -29,20 +36,29 @@ android {
         applicationId = "com.robomaster.control"
         minSdk = 24
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.9.2"
+        versionCode = 18
+        versionName = "0.9.3"
     }
 
     signingConfigs {
         create("release") {
-            val f = rootProject.file(ksFile)
-            if (f.exists()) {
-                storeFile = f
+            // 三道闸门全过才绑定：keystore 真的存在 + 两个口令都非空。
+            // 任何一条不满足就保持空签名（release 构建未签名），而不是塞一个占位口令
+            // 去"成功"签名——那种包在真机上是装不上的，失败得越早越好。
+            if (ksReady) {
+                storeFile = rootProject.file(ksFile)
                 storePassword = ksStorePass
                 keyAlias = ksKeyAlias
                 keyPassword = ksKeyPass
                 enableV1Signing = true
                 enableV2Signing = true
+            } else {
+                logger.lifecycle(
+                    "[signing] 跳过 release 签名：keystore=${rootProject.file(ksFile).exists()} " +
+                        "storePassword=${ksStorePass.isNotEmpty()} keyPassword=${ksKeyPass.isNotEmpty()}；" +
+                        "在 local.properties 写 langya.storeFile / langya.storePassword / " +
+                        "langya.keyAlias / langya.keyPassword 后重新构建"
+                )
             }
         }
     }
@@ -50,7 +66,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            if (ksReady) signingConfig = signingConfigs.getByName("release")
         }
     }
 
@@ -70,13 +86,12 @@ android {
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
     }
 
-    lint {
-        // AGP 8.7.3 的 lint 分析器与 Kotlin 2.2 的 K2 前端不兼容（NonNullableMutableLiveData
-        // 检测器会在 DataBridge.kt 上抛 KaCallableMemberCall 断言失败）。release 打包不跑
-        // lintVital，改由 assembleDebug + 手工审查保证质量。
-        checkReleaseBuilds = false
-        abortOnError = false
-    }
+    // 这里不再整块关掉 lint。历史上的豁免是给 AGP 8.7.3 的 lint + K2 前端在
+    // bridge/DataBridge.kt 上的 KaCallableMemberCall 断言失败开的（那个文件已随
+    // bridge/ 模块一起删除）。若之后仍有**单条**误报，只按规则号精准禁用，例如：
+    //   lint { disable += "MutableLiveDataMutation" }
+    // 不要恢复 checkReleaseBuilds=false / abortOnError=false，那会让真实问题
+    // 一路静默到上机。
 }
 
 dependencies {

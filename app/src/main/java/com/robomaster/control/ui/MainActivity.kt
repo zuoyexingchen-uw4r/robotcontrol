@@ -24,7 +24,12 @@ import com.robomaster.control.ui.theme.LangyaTheme
  * 责任划分：
  * - UI 全是 Compose（[ConsoleScreen]），本类只做窗口、权限、二级页面跳转；
  * - 所有业务（图传 / 视觉 / 串口 / 非图传流 / 系统状态）都在 [ConsoleViewModel]；
- * - 旧的 XML 控制台（BridgeActivity / VisionSettingsActivity）保留为二级页面。
+ * - 视觉设置（[VisionSettingsActivity]）仍保留为 XML 二级页。
+ *
+ * 旧的 XML「桥接控制台」[BridgeActivity] 已随 `bridge/` 模块一并移除：它的三项能力
+ * （串口透传 / 数据流2 / 图传启停）现在分别由 LaserBridge（非图传流 FA 5B）、
+ * 已删除的 8766 通道、以及控制台的图传开关承担，留着一个能开第二套串口链路的
+ * 入口反而会跟 ConsoleViewModel 抢 CH343。
  *
  * 保留 `screenOrientation=landscape` 与 USB_DEVICE_ATTACHED 过滤器：
  * 插上 CH343 时系统会直接拉起本界面。
@@ -59,9 +64,6 @@ class MainActivity : ComponentActivity() {
                     vm = vm,
                     onOpenVisionSettings = {
                         startActivity(Intent(this, VisionSettingsActivity::class.java))
-                    },
-                    onOpenBridge = {
-                        startActivity(Intent(this, BridgeActivity::class.java))
                     },
                     onOpenAccessibility = { openAccessibilitySettings() },
                     onLockScreen = { lockScreen() },

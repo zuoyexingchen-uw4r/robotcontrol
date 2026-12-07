@@ -5,8 +5,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 /**
  * 非图传流的进程级单例。
  *
- * 为什么需要一个中心：图传、视觉、激光桥以前各自 new 一套 socket（`TcpChannel`、
- * `VisionUdpLink`、`GameStreamSender`、`LaserBridge` 的内置 UDP），重连策略、端口常量、
+ * 为什么需要一个中心：图传、视觉、激光桥以前各自 new 一套 socket（旧的 TCP 通道封装、
+ * `GameStreamSender`、`LaserBridge` 的内置 UDP），重连策略、端口常量、
  * 错误上报全是四份。现在只有一条非图传流，就必须只有**一个** socket 对和**一份**生命周期。
  *
  * 引用计数：激光桥（USB 侧）和视觉上行各持一个租约，谁最后释放谁关链路。

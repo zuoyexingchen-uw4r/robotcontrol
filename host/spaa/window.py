@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import time
 
 from OpenGL import GL as gl
@@ -25,6 +26,7 @@ from . import config as cfgmod
 from .decoder import VideoDecoder
 from .game_state import GameState, MockSource
 from .geometry import CameraModel
+from .hold_gate import HoldGate
 from .hud import SpaaHud
 from .qr_dialog import QrDialog
 from .rx_aux import AuxLink
@@ -170,6 +172,7 @@ class MainWindow(QMainWindow):
         self.rx = VideoReceiver(self.cfg, self.rx_q)
         self.dec = VideoDecoder(self.cfg, self.rx_q)
         self.aux = AuxLink(self.cfg)
+        self.aux.on_log = self._aux_log      # 断连/绑定失败要能被看见，别静默吞掉
         # 分辨率由解码器从码流里探测，先按兜底值建模型；探测出真值后 _tick 里重建
         self._frame_size = self.dec.size()
         self.cam = CameraModel(self.cfg, self._frame_size[0], self._frame_size[1])
@@ -191,7 +194,9 @@ class MainWindow(QMainWindow):
         self.game = GameState()
         self.mock = MockSource(self.game) if self.cfg.get("mock_events", False) else None
         self.toasts: list[tuple[str, str, str, float]] = []
-        self._hold: dict[str, float] = {}      # 长按动作 -> 按下时刻
+        # 长按确认门槛：纯逻辑状态机（可单测），按下/松开/进度/到点都在它里面。
+        # 重启与断电都是不可逆动作，阈值来自 cfg["hold"]，默认 3000ms。
+        self.hold = HoldGate(self.cfg.get("hold", {}))
         self._aim_mode = "aim_manual"
         self._gear = False
 
@@ -247,16 +252,10 @@ class MainWindow(QMainWindow):
                 self.toasts.append((ev.text, ev.detail, ev.tone, now))
         self.toasts = [t for t in self.toasts if now - t[3] < 3.8][-8:]
 
-        # 长按：进度交给 HUD 画，走满就执行
-        hold_prog: dict[str, float] = {}
-        for act in list(self._hold):
-            dur = float(self.cfg["hold"].get(f"{act}_ms", 3000)) / 1000.0
-            el = now - self._hold[act]
-            if el >= dur:
-                self._hold.pop(act, None)
-                self._execute(act)
-            else:
-                hold_prog[act] = el / dur
+        # 长按：进度交给 HUD 画，走满就执行（HoldGate 保证只触发一次）
+        hold_prog = self.hold.progress(now)
+        for act in self.hold.take_due(now):
+            self._execute(act)
 
         state = {
             "frame_ready": frame_ready,
@@ -303,14 +302,14 @@ class MainWindow(QMainWindow):
                 act = self._action_for_key(n)
                 if act:
                     if act == "restart":
-                        self._hold["restart"] = time.time()   # 长按 3s 才发
+                        self.hold.press("restart", time.time())   # 长按 3s 才发
                     else:
                         self._do_action(act)
                 return
 
         # J 长按断电（不写进武器栏，但按下要能看到进度）
         if k == Qt.Key_J:
-            self._hold["power_off"] = time.time()
+            self.hold.press("power_off", time.time())
             return
 
         # 0 = 配对二维码，F2 = 设置（IP/端口/槽位）
@@ -344,10 +343,10 @@ class MainWindow(QMainWindow):
             return
         k = e.key()
         if k == Qt.Key_J:
-            self._hold.pop("power_off", None)
+            self.hold.release("power_off")
         for n in range(3, 10):
             if k == getattr(Qt, f"Key_{n}") and self._action_for_key(n) == "restart":
-                self._hold.pop("restart", None)
+                self.hold.release("restart")
         super().keyReleaseEvent(e)
 
     def _do_action(self, act: str) -> None:
@@ -360,25 +359,39 @@ class MainWindow(QMainWindow):
             self._toast(f"瞄准模式：{names[act]}", "", "info")
         elif act == "reload":
             self._ammo = min(24, self._ammo + 8)
-            self._toast("装填弹药", "+8", "good")
-            # TODO 主控下行 cmd bit2 脉冲
+            # 主控下行 cmd bit2（脉冲）：弹药计数只是本地规则计数，
+            # 真正的"装填"动作由主控执行，必须真下发，否则界面在骗人。
+            ok = self.aux.send_reload()
+            self._toast("装填弹药", "+8" if ok else "指令未下发", "good" if ok else "bad")
         elif act == "gear":
             self._gear = not self._gear
-            self._toast("起落架放下" if self._gear else "起落架收起", "", "info")
-            # TODO 主控下行 cmd bit3/bit4
+            # 主控下行 cmd bit3（放下）/ bit4（收起），两位互斥
+            ok = self.aux.send_gear(self._gear)
+            self._toast(
+                "起落架放下" if self._gear else "起落架收起",
+                "" if ok else "指令未下发",
+                "info" if ok else "bad",
+            )
 
     def _execute(self, act: str) -> None:
-        """长按走满后执行。两个都不可逆，先只弹提示并留下行接口。"""
+        """长按走满后执行。两个都不可逆：门槛只在长按，**不做单按触发**。"""
         if act == "restart":
-            self._toast("重启电控已下发", "", "bad")
-            # TODO 主控下行 cmd bit5
+            ok = self.aux.send_restart()      # 主控下行 cmd bit5
+            self._toast("重启电控已下发" if ok else "重启指令未下发", "", "bad")
         elif act == "power_off":
-            self._toast("车辆电源已断开", "", "bad")
-            # TODO 主控下行 cmd bit6
+            ok = self.aux.send_power_off()    # 主控下行 cmd bit6
+            self._toast("车辆电源已断开" if ok else "断电指令未下发", "", "bad")
 
     def _toast(self, text: str, detail: str = "", tone: str = "info") -> None:
         self.toasts.append((text, detail, tone, time.time()))
         self.toasts = self.toasts[-8:]
+
+    def _aux_log(self, line: str) -> None:
+        """非图传链路日志（收包线程回调）：终端可见 + 异常转 toast。"""
+        print(f"[net] {line}", file=sys.stderr)
+        low = line.lower()
+        if any(k in low for k in ("失败", "错误", "断开", "占用", "err")):
+            self._toast("链路异常", line.split(" ", 1)[-1][:40], "bad")
 
     # ─────────── 配网 / 配对 ───────────
 
@@ -429,6 +442,7 @@ class MainWindow(QMainWindow):
             # 端口变了只能重开监听；图传同理，提示用户重启程序
             self.aux.stop()
             self.aux = AuxLink(self.cfg)
+            self.aux.on_log = self._aux_log
             self.aux.start()
             self._toast("端口已更新", "非图传流已重启，图传端口请重启程序", "info")
         else:

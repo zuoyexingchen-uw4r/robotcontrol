@@ -1,6 +1,5 @@
 package com.robomaster.control.video
 
-import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraCaptureSession
@@ -20,7 +19,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Size
 import android.view.Surface
-import com.robomaster.control.bridge.TcpChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -120,7 +118,6 @@ class CameraStreamer(
     /** 每个 IDR 是否重复拼参数集。由 [Config.repeatCsd] + codecMime 决定，见 Config 注释 */
     private var repeatCsdPerIdr = false
     private var pendingCsd: ByteArray? = null
-    private var controlChannel: TcpChannel? = null
     private var thread: HandlerThread? = null
 
     /** 打开相机 + 建会话的异步任务；stop() 时取消，防止过期的 openCamera 回调污染新一轮 */
@@ -818,12 +815,22 @@ class CameraStreamer(
         runCatching {
             enc.setParameters(Bundle().apply { putInt(MediaFormat.KEY_BIT_RATE, boosted) })
         }
-        // IDR 通常在一个帧间隔内编码完成，400ms 后恢复基准码率
-        handler?.postDelayed({
-            runCatching {
-                encoder?.setParameters(Bundle().apply { putInt(MediaFormat.KEY_BIT_RATE, base) })
-            }
-        }, IDR_BITRATE_BOOST_MS)
+        // 竞争条件：丢帧风暴时 boost 会被 300ms 内连续调用。老实现每次 post 一个新的
+        // 匿名 Runnable，几个回调排队执行——**最早**那个先到点，把码率打回 base，
+        // 于是第二、三个 IDR 拿到的是基准码率（"抬了等于没抬"，画面照糊）。
+        // 现在用唯一一个 Runnable：每次抬高前先 removeCallbacks，再重新 post，
+        // 恢复时刻永远从**最后一次**抬高算起。
+        val h = handler ?: return
+        h.removeCallbacks(restoreBitrateRunnable)
+        h.postDelayed(restoreBitrateRunnable, IDR_BITRATE_BOOST_MS)
+    }
+
+    /** 码率恢复任务（复用同一个实例，配合 removeCallbacks 去掉旧的一次性回调） */
+    private val restoreBitrateRunnable = Runnable {
+        val base = currentCfg?.bitrate ?: return@Runnable
+        runCatching {
+            encoder?.setParameters(Bundle().apply { putInt(MediaFormat.KEY_BIT_RATE, base) })
+        }
     }
 
     /**
@@ -870,7 +877,6 @@ class CameraStreamer(
         currentCfg = null
         pendingCsd = null          // 别让下次启动用到上一轮的参数集
         repeatCsdPerIdr = false
-        runCatching { controlChannel?.stop() }; controlChannel = null
         thread?.quitSafely(); thread = null; handler = null
     }
 

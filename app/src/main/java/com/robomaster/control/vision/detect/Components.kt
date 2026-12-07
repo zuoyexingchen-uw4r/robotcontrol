@@ -29,6 +29,35 @@ object Components {
         return arr
     }
 
+    /**
+     * flood fill 的显式栈（x、y 各一条），按线程复用。
+     *
+     * 老实现用 `ArrayDeque<Int>`：Java 的 ArrayDeque 没有 `int` 特化，每次 push 都要
+     * `Integer.valueOf` 装箱、pop 再拆箱。640×480 一帧的连通域动辄十几万像素，
+     * 即每帧几十万次装箱 + 相应 GC 压力 —— 这是检测耗时里最容易被忽略的一块。
+     * 换成 ThreadLocal 的原始 IntArray 后零装箱、零分配（容量不够时按 2 倍扩容）。
+     */
+    private class IntStack {
+        var data = IntArray(1024)
+        var size = 0
+
+        fun push(v: Int) {
+            if (size == data.size) data = data.copyOf(size * 2)
+            data[size++] = v
+        }
+
+        fun pop(): Int = data[--size]
+
+        fun isEmpty(): Boolean = size == 0
+
+        fun clear() {
+            size = 0
+        }
+    }
+
+    private val stackXRef = ThreadLocal.withInitial { IntStack() }
+    private val stackYRef = ThreadLocal.withInitial { IntStack() }
+
     /** 连通域统计 */
     class Blob(
         val label: Int,
@@ -73,18 +102,20 @@ object Components {
                 val idx = y * w + x
                 if (mask[idx] == 0.toByte() || visited[idx]) continue
 
-                // 扫描线 flood fill（8 邻接）
+                // 扫描线 flood fill（8 邻接）：栈按线程复用，热循环里不做任何装箱
                 val blob = Blob(++label)
                 val start = scratchLen
-                val stackX = ArrayDeque<Int>()
-                val stackY = ArrayDeque<Int>()
-                stackX.addLast(x)
-                stackY.addLast(y)
+                val stackX = stackXRef.get()!!
+                val stackY = stackYRef.get()!!
+                stackX.clear()
+                stackY.clear()
+                stackX.push(x)
+                stackY.push(y)
                 visited[idx] = true
 
-                while (stackX.isNotEmpty()) {
-                    val px = stackX.removeLast()
-                    val py = stackY.removeLast()
+                while (stackX.size > 0) {
+                    val px = stackX.pop()
+                    val py = stackY.pop()
                     blob.area++
                     blob.sumX += px
                     blob.sumY += py
@@ -107,8 +138,8 @@ object Components {
                             val nidx = ny * w + nx
                             if (visited[nidx] || mask[nidx] == 0.toByte()) continue
                             visited[nidx] = true
-                            stackX.addLast(nx)
-                            stackY.addLast(ny)
+                            stackX.push(nx)
+                            stackY.push(ny)
                         }
                     }
                 }

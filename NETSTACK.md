@@ -148,8 +148,8 @@ net/
 ├── PacketCodec.kt    16B 包头编解码 + 去重键
 ├── FecBlock.kt       5+1 编码与单擦除恢复
 ├── UartSlot.kt       槽构造/解析、KA、本机操作、原始字节分片
-├── UartSlotFramer.kt USB 字节流 → 60B 槽（兼容 39B/60B 主控帧）
-├── UartLink.kt       单流复用：攒包 / 重放 / KA / 双承载 / 统计
+├── UartSlotFramer.kt USB 字节流 → 60B 槽（兼容 39B/60B 主控帧，环形缓冲满丢最旧）
+├── UartLink.kt       单流复用：攒包 / 重放 / KA / 双承载 / 统计（seq 原子取号）
 ├── NetCore.kt        进程级单例 + 引用计数 + JSON 分发 + UART 写入入口
 └── Pairing.kt        扫码配对编解码（扫描入口未接）
 ```
@@ -214,9 +214,9 @@ link.sendJson("""{"t":"vision",...}""")
 | 旧通道 | 现在 |
 |---|---|
 | 视频 UDP 46000 | 视频 UDP 47000 |
-| 控制 TCP 47000 | 不变（与视频同号） |
-| 串口透传 TCP 8765 | 非图传流 `FA 5B` 槽（`SerialBridge` 保留但不要启动） |
-| 数据流 2 TCP 8766 | 删除 |
+| 控制 TCP 47000 | 关键帧请求改为 **UDP 回发视频源地址**（`00 00 03 01`）；上位机仍保留 TCP 监听作 Moonlight 兼容 |
+| 串口透传 TCP 8765 | 非图传流 `FA 5B` 槽（`SerialBridge` 已删除） |
+| 数据流 2 TCP 8766 | 删除（`DataBridge` / `TcpChannel` 一并删除） |
 | 激光上行 UDP 8768 | 非图传流 48000 |
 | 激光下行 TCP 8767 | 删除；PC 改用 `FA 5B` / `FA 5A` |
 | 视觉 + 设置 UDP 31001 / 31002 | 非图传流长帧 JSON |

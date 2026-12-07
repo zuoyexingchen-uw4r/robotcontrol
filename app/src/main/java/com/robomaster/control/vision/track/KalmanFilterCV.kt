@@ -23,18 +23,26 @@ import kotlin.math.sqrt
  * 处理方式取**软门控**而非硬丢弃：按 d²/9.21 膨胀 R 再更新，
  * 等价于"可信度按马氏距离打折"——既不会让一条离群观测把轨迹拽飞，
  * 又能在目标真正机动时不至于跟丢（硬丢弃连续几帧就会丢线索）。
+ *
+ * ## 2026-12 新增：动态帧间隔 predict(dtSec)
+ *
+ * CV 模型的 F、Q 都是 dt 的函数（F 的右上块 = dt·I，Q 按 dt⁴/dt³/dt² 分布）。
+ * 原实现把 dt 固定在构造参数上：一旦 detectEveryNFrames 改动、或相机帧率波动，
+ * 速度状态（x[2]、x[3]）与位置外推都会按错误的时基换算——dt 实际 0.066s 却按
+ * 0.1s 推进，速度被系统性低估 34%，Q 也偏小导致滤波过度自信（NIS 持续偏大）。
+ * 现在由调用方用 System.nanoTime() 量出真实帧间隔传入 [predict]。
  */
 class KalmanFilterCV(
-    private val dt: Double = 0.1,          // 帧间隔（秒），按检测频率调整
-    processNoise: Double = 1.0,            // 过程噪声强度（加速度方差）
-    private val measurementNoise: Double = 4.0,  // 测量噪声（像素方差）
+    private val dt: Double = 0.1,   // 默认帧间隔（秒）；predict() 无参时用它
+    private val processNoise: Double = 1.0,       // 过程噪声强度（加速度方差）
+    private val measurementNoise: Double = 4.0,   // 测量噪声（像素方差）
     private val gateNis: Double = GATE_99  // NIS 门限（χ²₂ 99% 分位 = 9.21）
 ) {
     // 状态 [x, y, vx, vy]
     private val x = DoubleArray(4)
     // 协方差 4×4
     private val p = Array(4) { DoubleArray(4) }
-    // 状态转移矩阵 F（匀速）
+    // 状态转移矩阵 F（匀速）：F[0][2]=F[1][3]=dt，其余为单位/零
     private val f = arrayOf(
         doubleArrayOf(1.0, 0.0, dt, 0.0),
         doubleArrayOf(0.0, 1.0, 0.0, dt),
@@ -46,17 +54,17 @@ class KalmanFilterCV(
         doubleArrayOf(1.0, 0.0, 0.0, 0.0),
         doubleArrayOf(0.0, 1.0, 0.0, 0.0)
     )
-    // 过程噪声 Q
-    private val q = Array(4) { DoubleArray(4) }.also { m ->
-        val dt2 = dt * dt
-        val dt3 = dt2 * dt
-        val dt4 = dt3 * dt
-        val qv = processNoise
-        m[0][0] = dt4 / 4 * qv; m[0][2] = dt3 / 2 * qv
-        m[1][1] = dt4 / 4 * qv; m[1][3] = dt3 / 2 * qv
-        m[2][0] = dt3 / 2 * qv; m[2][2] = dt2 * qv
-        m[3][1] = dt3 / 2 * qv; m[3][3] = dt2 * qv
+    // 过程噪声 Q（离散白噪声加速度模型，按 [dtSec] 重算）
+    private val q = Array(4) { DoubleArray(4) }
+
+    /** 最近一次用于推进状态的时间步长（秒）；初始等于构造参数 */
+    var dtSec: Double = dt.coerceIn(DT_MIN, DT_MAX)
+        private set
+
+    init {
+        retireModel(dtSec)
     }
+
     // 测量噪声 R
     private val r = arrayOf(
         doubleArrayOf(measurementNoise, 0.0),
@@ -89,11 +97,50 @@ class KalmanFilterCV(
         p.forEach { it.fill(0.0) }
         lastNis = 0.0
         initialized = false
+        // 模型回到构造时的默认时间步，避免上一次会话结尾的病态 dt 被继承下来
+        retireModel(dt)
     }
 
-    /** 预测（时间推进） */
-    fun predict() {
-        if (!initialized) return
+    /**
+     * 按实际帧间隔重建 F 与 Q（离散白噪声加速度模型）：
+     * ```
+     * F = [1 0 dt 0; 0 1 0 dt; 0 0 1 0; 0 0 0 1]
+     * Q = q·[dt⁴/4, dt³/2; dt³/2, dt²]  ⊗ I₂
+     * ```
+     * 每轴 Q 取 [[dt⁴/4, dt³/2], [dt³/2, dt²]]，正是"加速度为白噪声、方差 q"
+     * 时位置/速度在该时间步上的协方差增量。
+     */
+    private fun retireModel(dtInput: Double) {
+        val d = dtInput.coerceIn(DT_MIN, DT_MAX)
+        dtSec = d
+        f[0][2] = d
+        f[1][3] = d
+        val dt2 = d * d
+        val dt3 = dt2 * d
+        val dt4 = dt3 * d
+        val qv = processNoise
+        for (i in 0 until 4) q[i].fill(0.0)
+        q[0][0] = dt4 / 4 * qv; q[0][2] = dt3 / 2 * qv
+        q[1][1] = dt4 / 4 * qv; q[1][3] = dt3 / 2 * qv
+        q[2][0] = dt3 / 2 * qv; q[2][2] = dt2 * qv
+        q[3][1] = dt3 / 2 * qv; q[3][3] = dt2 * qv
+    }
+
+    /** 预测（时间推进），沿用上一次建模用的 dt（初始为构造参数） */
+    fun predict() = predict(dtSec)
+
+    /**
+     * 按真实帧间隔预测（时间推进）。
+     *
+     * @param dtInputSec 距上一次有效观测的真实秒数（内部钳位到 [DT_MIN]..[DT_MAX]，
+     *   防止首帧/卡顿造成 dt=0 或 dt=3s 这类会直接把协方差打爆的输入）
+     */
+    fun predict(dtInputSec: Double) {
+        if (!initialized) {
+            retireModel(dtInputSec)
+            return
+        }
+        retireModel(dtInputSec)
         // x = F·x
         val nx = DoubleArray(4)
         for (i in 0 until 4) {
@@ -230,7 +277,7 @@ class KalmanFilterCV(
 
     /** 预测 N 步后的位置（用于提前量计算） */
     fun predictAhead(steps: Int): Pair<Double, Double> {
-        val t = steps * dt
+        val t = steps * dtSec
         return (x[0] + x[2] * t) to (x[1] + x[3] * t)
     }
 
@@ -246,5 +293,9 @@ class KalmanFilterCV(
 
         /** R 膨胀上限（防止发散） */
         const val MAX_INFLATE = 64.0
+
+        /** 允许的最小/最大时间步长（秒）：低于一帧间隔上限、高于手滑/卡顿的量级 */
+        const val DT_MIN = 0.01
+        const val DT_MAX = 0.5
     }
 }

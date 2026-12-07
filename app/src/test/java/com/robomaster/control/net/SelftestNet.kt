@@ -25,16 +25,18 @@ object SelftestNet {
         fecTests()
         keepAliveTests()
         framerTests()
+        framerOverflowTests()
+        uartLinkSeqTests()
         println("net selftest: $passed/${passed + failed}")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
 
-    private fun check(name: String, ok: Boolean) {
+    private fun check(name: String, ok: Boolean, detail: String = "") {
         if (ok) {
             passed++
         } else {
             failed++
-            println("FAIL  $name")
+            println("FAIL  $name  $detail")
         }
     }
 
@@ -135,5 +137,104 @@ object SelftestNet {
         check("切出 2 槽", out.size == 2)
         check("雷达槽帧头", out.getOrNull(0)?.let { NetProto.headerOf(it) } == NetProto.H_LIDAR)
         check("主控槽补零", out.getOrNull(1)?.let { it.size == 60 && (39 until 60).all { i -> it[i] == 0.toByte() } } == true)
+        check("正常流不产生溢出", framer.overflowDrops == 0L)
+    }
+
+    /**
+     * 环形缓冲溢出保护（2026-12 修复点）。
+     *
+     * 先说清楚这条分支有多难走到：`feed()` 是逐字节"写入 → 立刻抽帧"，缓冲区容量
+     * 8192 而最长帧才 60B，因此**正常输入下永远填不满**（20KB 垃圾突发也填不满，
+     * 见下面的用例）。它是给"驱动/固件一次吐出有帧头但永远凑不齐的畸形数据"这种
+     * 异常情况兜底的，所以这里用两种方式验证：
+     *
+     * 1. 直接验证满判据（[UartSlotFramer.isFull]）的语义；
+     * 2. 用容量 8 的实例构造必然淤积的输入（`55 AA` 帧头 + 60B 帧永远塞不下），
+     *    让"满"分支真的执行，确认它丢最旧、计数、且不产生假槽、不抛异常。
+     */
+    private fun framerOverflowTests() {
+        // 满判据本身：留一个空位区分空/满
+        check("满判据-压满为真", UartSlotFramer.isFull(0, 8191, 8192))
+        check("满判据-差一字节为假", !UartSlotFramer.isFull(0, 8190, 8192))
+        check("满判据-空队列为假", !UartSlotFramer.isFull(0, 0, 8192))
+        check("满判据-回绕后仍成立", UartSlotFramer.isFull(100, 99, 8192))
+
+        val tiny = UartSlotFramer(ringSize = 8)
+        val out = ArrayList<ByteArray>()
+        // 0x55 0xAA 是合法雷达帧头，但 60B 帧在 8B 缓冲里永远凑不齐 → 必然触发"满"
+        tiny.feed(byteArrayOf(0x55, 0xAA.toByte()) + ByteArray(18) { 0x00 }, out)
+
+        check("溢出-保护被触发", tiny.overflowDrops >= 1L, "drops=${tiny.overflowDrops}")
+        check("溢出-同时计入坏帧", tiny.badFrames >= tiny.overflowDrops,
+            "bad=${tiny.badFrames} drops=${tiny.overflowDrops}")
+        check("溢出-不产生假槽", out.isEmpty() && tiny.lidarFrames == 0L, "out=${out.size}")
+        check("溢出-下次写入仍能入队（不卡死）",
+            runCatching { tiny.feed(ByteArray(16) { 0x33 }, out) }.isSuccess &&
+                tiny.overflowDrops >= 1L)
+
+        // 生产容量下，>8KB 的垃圾突发既不会溢出，也不会打乱后续合法帧
+        val framer = UartSlotFramer()
+        val junk = ByteArray(20000) { 0x11 }      // 帧头 0x1111 → 逐字节滑动丢弃
+        framer.feed(junk, ArrayList())
+        check("溢出-20KB 垃圾不触发满分支", framer.overflowDrops == 0L,
+            "drops=${framer.overflowDrops}（逐字节抽帧能自清）")
+
+        val lidar = ByteArray(60)
+        lidar[0] = 0x55; lidar[1] = 0xAA.toByte()
+        lidar[4] = 5; lidar[5] = 0
+        lidar[6] = 100; lidar[7] = 0
+        lidar[56] = 0x4C; lidar[57] = 0x04
+        for (i in 8 until 56) lidar[i] = (i % 250).toByte()
+        val out2 = ArrayList<ByteArray>()
+        framer.feed(lidar, out2)
+        check("溢出-垃圾流后仍可切出雷达槽", out2.size == 1 &&
+            NetProto.headerOf(out2[0]) == NetProto.H_LIDAR, "out=${out2.size}")
+
+        // 同一实例继续喂第二个合法帧：状态没被垃圾流带歪
+        val out3 = ArrayList<ByteArray>()
+        framer.feed(lidar, out3)
+        check("溢出-连续两帧都正确", out3.size == 1 && framer.lidarFrames == 2L,
+            "lidarFrames=${framer.lidarFrames}")
+    }
+
+    /**
+     * UartLink 取号并发安全（2026-12 修复点）。
+     *
+     * `seq` 原来是普通 Int：调用线程的 sendJson 与 net-sender 线程的 sendSlots
+     * 并发 `seq++`，读-改-写丢失会让两个包拿到同一个 seq；接收端按
+     * (seq, blockId, shardStart) 去重，后一个包会被当成重放副本丢掉。
+     * 现在 seq 是 AtomicInteger，8 线程 × 2000 次必须拿满 16000 个互不相同的号。
+     */
+    private fun uartLinkSeqTests() {
+        val link = UartLink("127.0.0.1")
+        val perThread = 2000
+        val threads = 8
+        val seen = java.util.Collections.synchronizedSet(HashSet<Int>(threads * perThread * 2))
+        val dup = java.util.concurrent.atomic.AtomicInteger()
+        val go = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(threads)
+        repeat(threads) {
+            Thread {
+                go.await()
+                repeat(perThread) {
+                    val s = link.nextSeq()
+                    if (!seen.add(s)) dup.incrementAndGet()
+                }
+                done.countDown()
+            }.apply { isDaemon = true }.start()
+        }
+        go.countDown()
+        val finished = done.await(20, java.util.concurrent.TimeUnit.SECONDS)
+
+        check("并发取号-线程按时完成", finished)
+        check("并发取号-无重复", dup.get() == 0, "dup=${dup.get()}")
+        check("并发取号-数量正确", seen.size == threads * perThread,
+            "seen=${seen.size} 期望=${threads * perThread}")
+        check("并发取号-序号就落在 16 位内", seen.all { it in 0..0xFFFF })
+
+        // 自增严格单调（单线程视角）：连续取号的差值恒为 1
+        val a = link.nextSeq()
+        val b = link.nextSeq()
+        check("并发取号-单线程连续", (b - a) and 0xFFFF == 1, "a=$a b=$b")
     }
 }

@@ -38,18 +38,10 @@ class Settings private constructor(context: Context) {
         get() = sp.getInt("video_port", 47000)
         set(v) = sp.edit().putInt("video_port", v).apply()
 
+    /** 图传控制端口（历史字段：手机端已改为 UDP 回发视频源地址，仅保留兼容读写） */
     var controlPort: Int
         get() = sp.getInt("control_port", 47000)
         set(v) = sp.edit().putInt("control_port", v).apply()
-
-    var serialPort: Int
-        get() = sp.getInt("serial_port", 8765)
-        set(v) = sp.edit().putInt("serial_port", v).apply()
-
-    /** 第二数据流通道端口 */
-    var dataPort: Int
-        get() = sp.getInt("data_port", 8766)
-        set(v) = sp.edit().putInt("data_port", v).apply()
 
     var baud: Int
         get() = sp.getInt("baud", 115200)

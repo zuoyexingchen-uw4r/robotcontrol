@@ -15,7 +15,6 @@ import android.os.BatteryManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.Settings as AndroidSettings
-import android.view.Surface
 import android.view.accessibility.AccessibilityManager
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.ImageBitmap
@@ -25,7 +24,6 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.robomaster.control.comm.ConnState
 import com.robomaster.control.laser.LaserBridgeService
 import com.robomaster.control.laser.RobotSlots
 import com.robomaster.control.net.NetCore
@@ -41,7 +39,6 @@ import com.robomaster.control.vision.VisionPipeline
 import com.robomaster.control.vision.VisionUdpLink
 import com.robomaster.control.vision.decide.FireController
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
@@ -231,6 +228,8 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     private var visionReader: ImageReader? = null
     private var visionPipeline: VisionPipeline? = null
     private var visionThread: HandlerThread? = null
+    /** YUV→RGB 的复用缓冲（按 w*h*3 懒分配，只给视觉分析线程用） */
+    private var rgbBuf: ByteArray? = null
     private var laserRunning = false
 
     /**
@@ -902,6 +901,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         visionThread = null
         visionPipeline?.reset()
         visionPipeline = null
+        rgbBuf = null   // 停止推流就把这块（可达 6MB）还给 GC
         state = state.copy(streaming = false, visionRunning = false, fpsLive = 0f, upKbps = 0f)
         previewFrame = null
         previewBoxes = emptyList()
@@ -1011,7 +1011,10 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         if (pipeline == null) return
         // 视觉分析节流：图传 30fps，分析保持 ~15fps，避免 CPU 翻倍
         if (++analysisTick % ANALYSIS_EVERY != 0) return
-        val rgb = VisionCamera.yuv420ToRgb(image, w, h)
+        // RGB 缓冲按尺寸复用：不复用的话每帧新分配 w*h*3（1080p 6MB），
+        // 大对象 GC 造成的毛刺会直接表现为"跟踪偶尔丢几帧"。
+        val rgb = VisionCamera.yuv420ToRgb(image, w, h, rgbBuf)
+        rgbBuf = rgb
         val result = runCatching { pipeline.process(rgb, w, h) }.getOrNull() ?: return
         if (result.processed) {
             // 手机预览的 YOLO 红框：把检测框映射到预览位图坐标（480×270），
@@ -1056,10 +1059,14 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ───────────────────────── 串口桥 / 重连 ─────────────────────────
+    // ───────────────────────── 激光桥（USB 唯一持有者）/ 重连 ─────────────────────────
 
-    /** 强制接管串口时顺带把串口桥拉起（USB 唯一持有者） */
-    fun startSerialBridge() {
+    /**
+     * 拉起激光桥 [LaserBridgeService]：它同时是 USB(CH343) 的唯一持有者与非图传流的
+     * 上行入口。历史上这里叫 startSerialBridge（当年还有一个独立的 `bridge/SerialBridge`
+     * 走 TCP 8765），那条链路已删除，现在只有这一条串口桥。
+     */
+    fun startLaserBridge() {
         val host = state.host.trim()
         if (host.isBlank()) {
             messages.tryEmit("请先填写上位机 IP")
@@ -1074,7 +1081,7 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
             if (state.forceSerial) "（强制接管）" else "（VID=${state.serialVid} PID=${state.serialPid}）")
     }
 
-    fun stopSerialBridge() {
+    fun stopLaserBridge() {
         ctx.stopService(Intent(ctx, LaserBridgeService::class.java))
         laserRunning = false
         state = state.copy(laserRunning = false)
@@ -1082,15 +1089,15 @@ class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun restartLaserBridge() {
-        stopSerialBridge()
-        startSerialBridge()
+        stopLaserBridge()
+        startLaserBridge()
     }
 
     /** 重新连接：停图传 → 重启串口桥/非图传流 → 再起图传 */
     fun reconnect() {
         log("[重连] 开始")
         stopStream()
-        if (laserRunning) restartLaserBridge() else startSerialBridge()
+        if (laserRunning) restartLaserBridge() else startLaserBridge()
         attachNetStats()
         // 捕获 stopStream() 之后的代次：若期间用户又操作（再次重连/停止），
         // 这个延迟任务就作废，避免重复 startStream 造成两个相机实例竞争。

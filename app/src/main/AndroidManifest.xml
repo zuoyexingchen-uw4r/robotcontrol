@@ -59,12 +59,6 @@
                 android:resource="@xml/usb_device_filter" />
         </activity>
 
-        <!-- 无线桥接 + 低延迟图传控制台 -->
-        <activity
-            android:name=".ui.BridgeActivity"
-            android:exported="false"
-            android:screenOrientation="landscape" />
-
         <!-- 视觉功能设置（预处理/检测/追踪/开火/导航开关） -->
         <activity
             android:name=".ui.VisionSettingsActivity"

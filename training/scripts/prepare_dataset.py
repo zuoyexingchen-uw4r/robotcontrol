@@ -43,8 +43,11 @@ def main():
         print(f"{split}: {len(pairs)} 张")
 
     yaml = DST / "dataset.yaml"
+    # 路径一律写**相对**形式：`path: .` 表示"dataset.yaml 自己所在的目录"，
+    # Ultralytics 以 yaml 位置为基准解析。写绝对路径的话，换台机器 clone 下来
+    # 训练脚本第一行就报 "Dataset images not found"，还得手改 yaml。
     yaml.write_text(
-        f"path: {DST.as_posix()}\n"
+        "path: .\n"
         "train: images/train\n"
         "val: images/val\n"
         "nc: 2\n"
@@ -53,7 +56,7 @@ def main():
         "  1: base\n",
         encoding="utf-8",
     )
-    print(f"数据集就绪：{yaml}")
+    print(f"数据集就绪：{yaml}（path=. 相对路径，可在任意机器直接训练）")
 
 
 if __name__ == "__main__":

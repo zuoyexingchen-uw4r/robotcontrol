@@ -23,7 +23,7 @@ import kotlinx.coroutines.runBlocking
  * 第一屏（HMI）状态与通信。
  *
  * 说明：图传已从「MJPEG 拉流 + 本地预览」改为「Camera2 硬编 + GameStream 推流」，
- * 由 [BridgeActivity] 与第一屏的一键启停直接控制（见 CameraStreamer），
+ * 由 Compose 控制台（ConsoleViewModel）直接控制（见 CameraStreamer），
  * 本 ViewModel 不再持有图传相关状态；舵机控制已按需求移除。
  */
 class MainViewModel(app: Application) : AndroidViewModel(app) {

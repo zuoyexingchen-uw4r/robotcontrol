@@ -1,4 +1,9 @@
-path: C:/Users/11603/cvplus/CVplus/langya-vision/training/data/yolo
+# YOLOv8 数据集配置（相对路径：任意机器 clone 后可直接训练）
+#
+# path 必须是 dataset.yaml **所在目录的相对路径**，Ultralytics 会以 yaml 文件位置
+# 为基准解析（也接受相对于当前工作目录的相对路径）。历史版本这里写死了某个开发机
+# 的绝对路径，换台机器训练第一行就报 "Dataset images not found"，得先手改 yaml。
+path: .
 train: images/train
 val: images/val
 nc: 2

@@ -5,12 +5,37 @@ v0.7 起不再自己开 8768 / 31001 两个 socket，统一走 `netstack.NetLink
 
 - 雷达帧：`55 AA` + 60B，16 点 × (距离 u16 mm + 强度 u8)
 - 主控帧：`AA 55 | type | seq(2 LE) | 16×int16 LE | crc16(2 LE)` = 39B（槽里补零到 60B）
+  - 上行 type=0x01（遥测），**下行 type=0x02（指令）**，见 [build_master_down]
 - 视觉结果 / 设置快照：长帧 JSON，`{t:"vision"|"settings", ...}`
 
 界面只读 `snapshot()`，所有解析都在收包线程完成。
+
+## 2026-12 补齐：上位机 → 主控 的下行指令
+
+`window.py` 里"装填 / 起落架 / 重启 / 断电"四个动作原来只有 TODO 和 toast，
+一条指令都没真下发。这里补上帧构造与发送封装：
+
+- 帧格式与固件参考实现 `firmware/esp32_laser_bridge_reference.ino` 的
+  `parse_master_down()` 逐字节一致（`AA 55 | 0x02 | seq | 16×i16 | crc16`），
+  指令位放在 **fields[1]**（固件 `apply_command()` 就是这么读的：f[1]=cmd）。
+- 下发通道是 `FA 5B` 原始字节槽（手机 `UartSlot.uartDown` → 写 CH343），
+  不需要为每条指令新增网络类型（见 NETSTACK.md §2）。
+- 指令位（与 `spaa/README.md`、PROTOCOL.md 同步）：
+
+  | bit | 含义 | 备注 |
+  |---|---|---|
+  | 2 | 装填弹药（reload） | 脉冲，单次 |
+  | 3 | 起落架放下 | 与 bit4 互斥 |
+  | 4 | 起落架收起 | |
+  | 5 | 重启电控（restart） | **上位机侧必须长按确认**，见 window.py |
+  | 6 | 断开车辆电源（power_off） | **上位机侧必须长按确认** |
+
+  长按门槛只存在于上位机（`cfg["hold"]["restart_ms"/"power_off_ms"]`）：
+  这里不做二次确认，但**不接受单次调用之外的批量/连发**，调用点必须保持长按。
 """
 from __future__ import annotations
 
+import collections
 import struct
 import threading
 import time
@@ -23,6 +48,18 @@ LIDAR_FRAME_LEN = 60
 
 LIDAR_HDR = b"\x55\xaa"
 MASTER_HDR = b"\xaa\x55"
+
+# 主控帧类型（与固件 MASTER_UP / MASTER_DOWN 一致）
+MASTER_UP_TYPE = 0x01
+MASTER_DOWN_TYPE = 0x02
+
+# 下行指令位（fields[1]）
+CMD_RELOAD = 1 << 2        # 装填弹药（脉冲）
+CMD_GEAR_DOWN = 1 << 3     # 起落架放下
+CMD_GEAR_UP = 1 << 4       # 起落架收起
+CMD_RESTART = 1 << 5       # 重启电控（长按确认后下发）
+CMD_POWER_OFF = 1 << 6     # 断开车辆电源（长按确认后下发）
+CMD_ALL = CMD_RELOAD | CMD_GEAR_DOWN | CMD_GEAR_UP | CMD_RESTART | CMD_POWER_OFF
 
 UP_FIELD_NAMES = [
     "seq", "status", "voltage_mv", "current_ma", "temp_0_1c",
@@ -44,6 +81,55 @@ def crc16(data: bytes) -> int:
 
 def parse_master(frame: bytes):
     if len(frame) != MASTER_FRAME_LEN or frame[:2] != MASTER_HDR:
+        return None
+    if crc16(frame[2:37]) != struct.unpack_from("<H", frame, 37)[0]:
+        return None
+    return (
+        frame[2],
+        struct.unpack_from("<H", frame, 3)[0],
+        list(struct.unpack_from("<16h", frame, 5)),
+    )
+
+
+def build_master_down(cmd: int, seq: int = 0,
+                      values: dict[int, int] | None = None) -> bytes:
+    """构造主控**下行**帧（39B，type=0x02）。
+
+    帧格式与固件 `build_master(MASTER_DOWN, ...)` / `parse_master_down()` 完全对应：
+
+    | off | len | 字段 | 说明 |
+    |---|---|---|---|
+    | 0 | 2 | `AA 55` | 帧头 |
+    | 2 | 1 | type | `0x02` = 下行 |
+    | 3 | 2 | seq | 小端 u16，下行自增 |
+    | 5 | 32 | fields[16] | i16 小端；**fields[1] = cmd 位** |
+    | 37 | 2 | crc16 | 对 `frame[2:37]`（type..payload）算 MODBUS CRC |
+
+    @param cmd 指令位（[CMD_RELOAD] / [CMD_GEAR_DOWN] / ...）
+    @param seq 帧序号（0..65535）
+    @param values 其余字段覆盖，如 `{2: vx_mmps, 3: wz_0_01, 6: fire_rpm}`
+    """
+    fields = [0] * 16
+    fields[0] = seq & 0xFFFF
+    fields[1] = cmd & 0xFFFF
+    for idx, v in (values or {}).items():
+        if 2 <= idx < 16:          # 0/1 由本函数管理（seq / cmd），禁止调用方覆盖
+            fields[idx] = int(v)
+    frame = bytearray(MASTER_FRAME_LEN)
+    frame[0:2] = MASTER_HDR
+    frame[2] = MASTER_DOWN_TYPE
+    struct.pack_into("<H", frame, 3, seq & 0xFFFF)
+    for i, v in enumerate(fields):
+        struct.pack_into("<h", frame, 5 + i * 2, max(-32768, min(32767, v)))
+    struct.pack_into("<H", frame, 37, crc16(bytes(frame[2:37])))
+    return bytes(frame)
+
+
+def parse_master_down(frame: bytes) -> tuple[int, int, list[int]] | None:
+    """解析下行帧 → (type, seq, fields)；非法/CRC 错返回 None（自测与日志排障用）。"""
+    if len(frame) != MASTER_FRAME_LEN or frame[:2] != MASTER_HDR:
+        return None
+    if frame[2] != MASTER_DOWN_TYPE:
         return None
     if crc16(frame[2:37]) != struct.unpack_from("<H", frame, 37)[0]:
         return None
@@ -90,6 +176,9 @@ def parse_lidar(frame: bytes) -> list[tuple[float, int, int]]:
 
 class AuxLink:
 
+    #: 链路日志环形缓冲容量（条）
+    LOG_CAP = 64
+
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.running = False
@@ -113,6 +202,18 @@ class AuxLink:
         self.err = ""
         self.net_stats: dict = {}
 
+        # ── 下行状态 ──
+        self._down_seq = 0
+        self.down_sent = 0
+        self.down_failed = 0
+        self.last_down = ""
+
+        # ── 链路日志（透明转发给界面）──
+        # 老实现给 NetLink 传的是 `log=lambda msg: None`：断连、端口占用、
+        # 绑失败、JSON 解包错误全被吞掉，现场只能看到"没数据"却不知道原因。
+        self.logs: collections.deque[tuple[float, str]] = collections.deque(maxlen=self.LOG_CAP)
+        self.on_log: "collections.abc.Callable[[str], None] | None" = None
+
     # ─────────── 启停 ───────────
 
     def start(self) -> None:
@@ -126,7 +227,7 @@ class AuxLink:
             on_slot=self._on_slot,
             on_json=self._on_json,
             on_stats=self._on_net_stats,
-            log=lambda msg: None,
+            log=self._log,
         )
         self.net.start()
 
@@ -135,6 +236,27 @@ class AuxLink:
         if self.net:
             self.net.stop()
             self.net = None
+
+    # ─────────── 链路日志透传 ───────────
+
+    def _log(self, msg: str) -> None:
+        """收 NetLink 的日志：进环形缓冲，同时回调给界面（线程安全）。"""
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        self.logs.append((time.time(), line))
+        cb = self.on_log
+        if cb is not None:
+            try:
+                cb(line)
+            except Exception:
+                pass            # 界面回调出错不能拖死收包/发送链路
+
+    def recent_logs(self, n: int = 8) -> list[str]:
+        """最近 n 条链路日志（新→旧按时间正序），供 HUD/设置页显示。"""
+        items = list(self.logs)
+        return [line for _t, line in items[-n:]]
+
+    def log_text(self, n: int = 4) -> str:
+        return " | ".join(self.recent_logs(n))
 
     # ─────────── 槽 → 业务 ───────────
 
@@ -176,10 +298,46 @@ class AuxLink:
         if st.get("err"):
             self.err = st["err"]
 
-    # ─────────── 下行（留给操控链路） ───────────
+    # ─────────── 下行：原始字节 / 主控指令帧 ───────────
 
     def send_uart(self, data: bytes) -> bool:
-        return bool(self.net and self.net.send_uart(data))
+        """任意原始字节写进手机侧 UART（`FA 5B` 槽，自动分片）。"""
+        ok = bool(self.net and self.net.send_uart(data))
+        if not ok:
+            self._log("[aux] UART 下发失败（非图传链路未就绪）")
+        return ok
+
+    def send_master_down(self, cmd: int, values: dict[int, int] | None = None) -> bool:
+        """构造并下发一帧主控下行指令（39B，type=0x02）。
+
+        序号自增（16 位回绕），帧内容与固件 `parse_master_down()` 对齐；
+        走 `FA 5B` 原始字节槽，不新增网络类型。
+        """
+        self._down_seq = (self._down_seq + 1) & 0xFFFF
+        frame = build_master_down(cmd, self._down_seq, values)
+        ok = self.send_uart(frame)
+        if ok:
+            self.down_sent += 1
+            self.last_down = f"cmd=0x{cmd:02X} seq={self._down_seq} {time.strftime('%H:%M:%S')}"
+        else:
+            self.down_failed += 1
+        return ok
+
+    def send_reload(self) -> bool:
+        """装填弹药（cmd bit2，脉冲）。"""
+        return self.send_master_down(CMD_RELOAD)
+
+    def send_gear(self, down: bool) -> bool:
+        """起落架放下/收起（cmd bit3 / bit4，互斥）。"""
+        return self.send_master_down(CMD_GEAR_DOWN if down else CMD_GEAR_UP)
+
+    def send_restart(self) -> bool:
+        """重启电控（cmd bit5）。**调用点必须先过长按确认**（见 window.py）。"""
+        return self.send_master_down(CMD_RESTART)
+
+    def send_power_off(self) -> bool:
+        """断开车辆电源（cmd bit6）。**调用点必须先过长按确认**。"""
+        return self.send_master_down(CMD_POWER_OFF)
 
     # ─────────── 快照 ───────────
 
@@ -200,4 +358,7 @@ class AuxLink:
                 "net": dict(self.net_stats),
                 "settings": (self.net.settings if self.net else None),
                 "err": self.err,
+                "down_sent": self.down_sent,
+                "down_failed": self.down_failed,
+                "last_down": self.last_down,
             }
