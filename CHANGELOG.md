@@ -26,8 +26,6 @@
 
 ### 安全与构建
 
-### 安全与构建
-
 - **移除 release 签名口令的明文默认值**：`app/build.gradle.kts` 里
   `langya.storePassword / langya.keyPassword` 的 fallback 由原来的硬编码口令改成空串。
   仓库是公开的，把口令写进构建脚本等于公开私钥口令。
