@@ -1,6 +1,7 @@
 package com.robomaster.control.ui
 
 import android.os.Bundle
+import java.util.Locale
 import android.widget.Button
 import android.widget.SeekBar
 import android.widget.Switch
@@ -48,7 +49,7 @@ class VisionSettingsActivity : AppCompatActivity() {
         binding.swAutoFire.isChecked = vs.autoFireEnabled
         binding.swNavigation.isChecked = vs.navigationEnabled
         binding.sbDetectEveryN.progress = vs.detectEveryNFrames - 1
-        binding.tvDetectEveryN.text = vs.detectEveryNFrames.toString()
+        binding.tvDetectEveryN.text = String.format(Locale.ROOT, "%d", vs.detectEveryNFrames)
     }
 
     private fun setupControls() {
@@ -69,7 +70,7 @@ class VisionSettingsActivity : AppCompatActivity() {
             SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 val n = progress + 1
-                binding.tvDetectEveryN.text = n.toString()
+                binding.tvDetectEveryN.text = String.format(Locale.ROOT, "%d", n)
                 vs.detectEveryNFrames = n
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {}

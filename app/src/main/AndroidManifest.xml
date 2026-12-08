@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- WLAN 图传 / 调试 -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -44,17 +45,20 @@
         android:required="false" />
 
     <application
+        android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.RobotControl"
         android:supportsRtl="true">
 
         <!-- 插入 CH343 设备时弹出打开 App 的选择框 -->
+        <!-- 车机固定横屏安装（支架横置）：这里是有意锁定，DiscouragedApi 警告不适用 -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:theme="@style/Theme.Langya.Light"
-            android:screenOrientation="landscape">
+            android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -71,7 +75,8 @@
         <activity
             android:name=".ui.VisionSettingsActivity"
             android:exported="false"
-            android:screenOrientation="landscape" />
+            android:screenOrientation="landscape"
+            tools:ignore="DiscouragedApi" />
 
         <!-- 激光雷达 + 主控混合桥前台服务（保活 + USB 自动重连） -->
         <service

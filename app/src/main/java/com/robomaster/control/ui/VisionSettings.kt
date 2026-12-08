@@ -2,6 +2,7 @@ package com.robomaster.control.ui
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 /**
  * 视觉功能设置（SharedPreferences "vision_prefs"）。
@@ -22,12 +23,12 @@ class VisionSettings private constructor(context: Context) {
     /** 去模糊（维纳反卷积，周期性在低分辨率上跑） */
     var deblurEnabled: Boolean
         get() = sp.getBoolean("deblur", false)
-        set(v) = sp.edit().putBoolean("deblur", v).apply()
+        set(v) = sp.edit { putBoolean("deblur", v) }
 
     /** 图像平滑（双边滤波，保边去噪） */
     var smoothingEnabled: Boolean
         get() = sp.getBoolean("smoothing", false)
-        set(v) = sp.edit().putBoolean("smoothing", v).apply()
+        set(v) = sp.edit { putBoolean("smoothing", v) }
 
     /**
      * 平滑算子选择：true = 导向滤波（O(1)，无光晕），false = 双边滤波。
@@ -38,12 +39,12 @@ class VisionSettings private constructor(context: Context) {
      */
     var guidedFilterEnabled: Boolean
         get() = sp.getBoolean("guided_filter", true)
-        set(v) = sp.edit().putBoolean("guided_filter", v).apply()
+        set(v) = sp.edit { putBoolean("guided_filter", v) }
 
     /** 去辉光（强光干扰抑制：高光检测 + 修复） */
     var deglareEnabled: Boolean
         get() = sp.getBoolean("deglare", false)
-        set(v) = sp.edit().putBoolean("deglare", v).apply()
+        set(v) = sp.edit { putBoolean("deglare", v) }
 
     /**
      * V 通道 CLAHE 归一化（颜色分割前提亮暗目标）。
@@ -52,7 +53,7 @@ class VisionSettings private constructor(context: Context) {
      */
     var vNormalizeEnabled: Boolean
         get() = sp.getBoolean("v_normalize", true)
-        set(v) = sp.edit().putBoolean("v_normalize", v).apply()
+        set(v) = sp.edit { putBoolean("v_normalize", v) }
 
     // ─────────── 相机与靶标标定（2026-12 起可配，换镜头/换规则版本不用改代码）───────────
 
@@ -62,31 +63,29 @@ class VisionSettings private constructor(context: Context) {
      */
     var hFovDeg: Float
         get() = sp.getFloat("h_fov_deg", DEFAULT_HFOV_DEG)
-        set(v) = sp.edit().putFloat("h_fov_deg", v.coerceIn(MIN_HFOV_DEG, MAX_HFOV_DEG)).apply()
+        set(v) = sp.edit { putFloat("h_fov_deg", v.coerceIn(MIN_HFOV_DEG, MAX_HFOV_DEG)) }
 
     /** 高地靶单块面板边长（mm）：规则书 2 大 + 2 小，这里按大板边长计 */
     var highlandPanelMm: Float
         get() = sp.getFloat("highland_panel_mm", DEFAULT_HIGHLAND_PANEL_MM)
-        set(v) = sp.edit()
-            .putFloat("highland_panel_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)).apply()
+        set(v) = sp.edit { putFloat("highland_panel_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)) }
 
     /** 基地靶圆靶直径（mm） */
     var baseTargetMm: Float
         get() = sp.getFloat("base_target_mm", DEFAULT_BASE_TARGET_MM)
-        set(v) = sp.edit()
-            .putFloat("base_target_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)).apply()
+        set(v) = sp.edit { putFloat("base_target_mm", v.coerceIn(MIN_SIZE_MM, MAX_SIZE_MM)) }
 
     // ─────────── 目标检测 ───────────
 
     /** 高地靶检测（4 面板绿框标靶板） */
     var highlandTargetEnabled: Boolean
         get() = sp.getBoolean("detect_highland", false)
-        set(v) = sp.edit().putBoolean("detect_highland", v).apply()
+        set(v) = sp.edit { putBoolean("detect_highland", v) }
 
     /** 基地靶检测（红圆靶：3 固定 + 1 移动） */
     var baseTargetEnabled: Boolean
         get() = sp.getBoolean("detect_base", false)
-        set(v) = sp.edit().putBoolean("detect_base", v).apply()
+        set(v) = sp.edit { putBoolean("detect_base", v) }
 
     /**
      * 检测处理频率：每 N 帧跑一次视觉管线（1=每帧）。
@@ -94,28 +93,28 @@ class VisionSettings private constructor(context: Context) {
      */
     var detectEveryNFrames: Int
         get() = sp.getInt("detect_every_n", 3)
-        set(v) = sp.edit().putInt("detect_every_n", v.coerceIn(1, 30)).apply()
+        set(v) = sp.edit { putInt("detect_every_n", v.coerceIn(1, 30)) }
 
     // ─────────── 目标追踪 ───────────
 
     /** 卡尔曼滤波追踪（CV 模型：匀速直线） */
     var trackingEnabled: Boolean
         get() = sp.getBoolean("tracking", false)
-        set(v) = sp.edit().putBoolean("tracking", v).apply()
+        set(v) = sp.edit { putBoolean("tracking", v) }
 
     // ─────────── 自动开火 ───────────
 
     /** 自动开火（弹道解算 + 摩擦轮速率输出；红外雷达数据接入后生效） */
     var autoFireEnabled: Boolean
         get() = sp.getBoolean("auto_fire", false)
-        set(v) = sp.edit().putBoolean("auto_fire", v).apply()
+        set(v) = sp.edit { putBoolean("auto_fire", v) }
 
     // ─────────── 导航 ───────────
 
     /** 导航（占位：等机械组完成机器人框架后开工） */
     var navigationEnabled: Boolean
         get() = sp.getBoolean("navigation", false)
-        set(v) = sp.edit().putBoolean("navigation", v).apply()
+        set(v) = sp.edit { putBoolean("navigation", v) }
 
     /**
      * HUD 设置快照；键名与 pc_hud/warhud/protocol.py 保持一致。

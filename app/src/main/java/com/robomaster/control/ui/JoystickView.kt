@@ -3,8 +3,8 @@ package com.robomaster.control.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
+import androidx.core.graphics.toColorInt
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.View
@@ -22,13 +22,13 @@ class JoystickView @JvmOverloads constructor(
     var onRelease: (() -> Unit)? = null
 
     private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1E2A38"); style = Paint.Style.FILL
+        color = "#1E2A38".toColorInt(); style = Paint.Style.FILL
     }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2FA8FF"); style = Paint.Style.STROKE; strokeWidth = 4f
+        color = "#2FA8FF".toColorInt(); style = Paint.Style.STROKE; strokeWidth = 4f
     }
     private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF5252"); style = Paint.Style.FILL
+        color = "#FF5252".toColorInt(); style = Paint.Style.FILL
     }
 
     private var knobX = 0f

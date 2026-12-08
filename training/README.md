@@ -20,7 +20,8 @@
 
 ```bash
 python training/scripts/auto_label.py     # 生成 YOLO txt 标注
-python training/scripts/prepare_dataset.py # 整理 train/val 目录
+python training/scripts/prepare_dataset.py # 整理 train/val 目录（按 sha256 去重 + 分组切分）
+python training/scripts/check_dataset.py   # 体检：跨 split 同图 / 图缺标注 / 标注缺图，退出码 0=干净
 python training/scripts/train.py          # 训练 + 导出 TFLite
 ```
 

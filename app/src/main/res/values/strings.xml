@@ -4,4 +4,24 @@
     <string name="accessibility_service_desc">在极端工况（USB 授权弹窗、应用停止、被系统回收）下自动恢复视觉与激光链路。仅用于局域网比赛设备。</string>
     <string name="device_admin_label">狼牙视觉 · 锁屏</string>
     <string name="device_admin_desc">只申请「锁定屏幕」权限，用于比赛间隙一键熄屏。</string>
+
+    <!-- 视觉设置二级页（activity_vision_settings.xml）：字符串集中在此，避免 lint HardcodedText -->
+    <string name="vs_back">← 返回</string>
+    <string name="vs_title">视觉功能设置</string>
+    <string name="vs_section_preprocess">图像预处理</string>
+    <string name="vs_deblur">去模糊（维纳反卷积）</string>
+    <string name="vs_smoothing">图像平滑（双边滤波）</string>
+    <string name="vs_deglare">去辉光（抗强光干扰）</string>
+    <string name="vs_section_detect">目标检测</string>
+    <string name="vs_highland">高地靶检测（绿框标靶板）</string>
+    <string name="vs_base">基地靶检测（红圆靶）</string>
+    <string name="vs_detect_every_n">检测频率（每 N 帧处理一次）</string>
+    <string name="vs_detect_every_n_value">3</string>
+    <string name="vs_section_tracking">目标追踪</string>
+    <string name="vs_tracking">卡尔曼滤波追踪（CV 模型）</string>
+    <string name="vs_section_autofire">自动开火</string>
+    <string name="vs_autofire">自动开火（弹道解算+摩擦轮速率）</string>
+    <string name="vs_section_nav">导航</string>
+    <string name="vs_nav">导航（占位：待机械组完成框架）</string>
+    <string name="vs_note">说明：预处理与检测为本次更新核心；自动开火需接入红外雷达数据后生效；导航待机械组完成机器人框架后开工。</string>
 </resources>

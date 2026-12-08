@@ -35,6 +35,11 @@ class CameraModel:
         self._sin = math.sin(self.pitch)
         self.ring_step = float(c.get("ring_step_mm", 1000))
         self.ring_max = float(c.get("ring_max_mm", 8000))
+        # ── 缓存（相机参数与画面尺寸在 CameraModel 生命周期内不变）──
+        # 1) 每个 step 的角度→(sin,cos) 表：一圈 120~360 次三角函数没必要每帧重算
+        # 2) 每个 (radius, step) 的投影结果：HUD 每帧都会要同样的几道环
+        self._trig: dict[float, tuple[tuple[float, float], ...]] = {}
+        self._ring_cache: dict[tuple[float, float], list[list[tuple[float, float]]]] = {}
 
     # ─────────── 基础投影 ───────────
 
@@ -55,33 +60,76 @@ class CameraModel:
 
     # ─────────── 地面等距环 ───────────
 
+    def _trig_table(self, step_deg: float) -> tuple[tuple[float, float], ...]:
+        """(sin, cos) 角度表，按 step 缓存。step 由 HUD 配置决定，取值离散。"""
+        table = self._trig.get(step_deg)
+        if table is not None:
+            return table
+        n = int(360 / step_deg) + 1
+        step_rad = math.radians(step_deg)
+        table = tuple(
+            (math.sin(i * step_rad), math.cos(i * step_rad)) for i in range(n)
+        )
+        self._trig[step_deg] = table
+        return table
+
     def ring_segments(self, radius_mm: float, step_deg: float = 3.0):
-        """一圈等距地面的投影折线（按可见性分段）。"""
+        """一圈等距地面的投影折线（按可见性分段）。
+
+        结果按 (半径, 步长) 缓存：相机内参与画面尺寸在实例生命周期内不变，
+        同一道环每帧都重算纯属浪费（HUD 60fps、每帧 2~4 道环）。
+        返回的是**缓存列表**，调用方只读、不要原地修改。
+        """
+        key = (radius_mm, step_deg)
+        cached = self._ring_cache.get(key)
+        if cached is not None:
+            return cached
+
+        # 局部化热点属性：内层循环里 self.xxx 是属性查找，几万次/秒不可忽略
+        fx = self.fx
+        fy = self.fy
+        cx = self.cx
+        cy = self.cy
+        sin_p = self._sin
+        cos_p = self._cos
+        h_sin = self.h * sin_p
+        h_cos = self.h * cos_p
+        r = radius_mm
+
         segs: list[list[tuple[float, float]]] = []
         cur: list[tuple[float, float]] = []
-        for i in range(int(360 / step_deg) + 1):
-            phi = math.radians(i * step_deg)
-            p = self.project_world(radius_mm * math.sin(phi),
-                                   radius_mm * math.cos(phi))
-            if p is None:
+        for sn, cs in self._trig_table(step_deg):
+            # 与 project_world 等价，只是内联掉函数调用与属性查找
+            z_fwd = r * cs
+            yc = h_cos - z_fwd * sin_p
+            zc = h_sin + z_fwd * cos_p
+            if zc <= 50.0:
                 if len(cur) > 1:
                     segs.append(cur)
                 cur = []
-            else:
-                cur.append(p)
+                continue
+            cur.append((fx * (r * sn) / zc + cx, fy * yc / zc + cy))
         if len(cur) > 1:
             segs.append(cur)
+
+        # 环数量有限（ring_show_mm 几道 + 目标距离环），加个上限防止异常配置撑爆
+        if len(self._ring_cache) > 64:
+            self._ring_cache.clear()
+        self._ring_cache[key] = segs
         return segs
 
     def azimuth_ray(self, phi_deg: float, r0_mm: float, r1_mm: float,
                     step_mm: float | None = None):
         """一条方位射线（沿地面），用于把环形网格连成透视网格。"""
         step = step_mm or max(200.0, (r1_mm - r0_mm) / 16.0)
+        # 方位角在整条射线上不变：原来在循环里每步都重算 radians+sin/cos
+        phi = math.radians(phi_deg)
+        sin_phi = math.sin(phi)
+        cos_phi = math.cos(phi)
         pts = []
         r = r0_mm
         while r <= r1_mm:
-            phi = math.radians(phi_deg)
-            p = self.project_world(r * math.sin(phi), r * math.cos(phi))
+            p = self.project_world(r * sin_phi, r * cos_phi)
             if p is not None:
                 pts.append(p)
             r += step

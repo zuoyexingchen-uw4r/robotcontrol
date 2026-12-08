@@ -119,6 +119,9 @@ app/src/main/java/com/robomaster/control/
 > 的一串 UAST 检测器连环崩，所以用官方的 `android.experimental.lint.version=8.9.2`
 > （= lint 31.9.2）覆盖 lint 版本，规则一条没关。详见 `gradle.properties` 注释。
 >
+> 当前基线：**0 error / 15 warning**（原 111）。已清掉死布局、硬编码文案、Ktx 建议项并补了
+> 应用图标；剩下的是依赖大版本提示（GradleDependency）与若干风格项，不影响构建。
+>
 > 构建环境实测（Android Studio 2026.2.2 自带 JBR 是 JDK 25，Gradle 8.9 不支持）：
 > 需 **JDK 21** 跑 Gradle，SDK 需 `platforms;android-36` + `build-tools;37.0.0`。
 

@@ -24,7 +24,7 @@
             android:id="@+id/btnBack"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="← 返回"
+            android:text="@string/vs_back"
             android:textSize="13sp"
             android:minWidth="0dp"
             android:minHeight="0dp"
@@ -35,12 +35,13 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="视觉功能设置"
+            android:text="@string/vs_title"
             android:textColor="#BD93F9"
             android:textSize="16sp"
             android:textStyle="bold"
             android:gravity="center"
-            android:paddingStart="8dp" />
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp" />
     </LinearLayout>
 
     <!-- ══ 可滚动内容区 ══ -->
@@ -62,7 +63,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="图像预处理"
+                android:text="@string/vs_section_preprocess"
                 android:textColor="#8BE9FD"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -70,17 +71,17 @@
                 android:paddingBottom="4dp" />
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="去模糊（维纳反卷积）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_deblur" />
                 <Switch android:id="@+id/swDeblur" style="@style/SettingsSwitch" />
             </LinearLayout>
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="图像平滑（双边滤波）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_smoothing" />
                 <Switch android:id="@+id/swSmoothing" style="@style/SettingsSwitch" />
             </LinearLayout>
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="去辉光（抗强光干扰）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_deglare" />
                 <Switch android:id="@+id/swDeglare" style="@style/SettingsSwitch" />
             </LinearLayout>
 
@@ -88,7 +89,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="目标检测"
+                android:text="@string/vs_section_detect"
                 android:textColor="#8BE9FD"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -96,12 +97,12 @@
                 android:paddingBottom="4dp" />
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="高地靶检测（绿框标靶板）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_highland" />
                 <Switch android:id="@+id/swHighland" style="@style/SettingsSwitch" />
             </LinearLayout>
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="基地靶检测（红圆靶）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_base" />
                 <Switch android:id="@+id/swBase" style="@style/SettingsSwitch" />
             </LinearLayout>
 
@@ -120,7 +121,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="检测频率（每 N 帧处理一次）"
+                    android:text="@string/vs_detect_every_n"
                     android:textColor="#F8F8F2"
                     android:textSize="14sp" />
 
@@ -128,7 +129,7 @@
                     android:id="@+id/tvDetectEveryN"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="3"
+                    android:text="@string/vs_detect_every_n_value"
                     android:textColor="#50FA7B"
                     android:textSize="14sp"
                     android:textStyle="bold"
@@ -147,7 +148,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="目标追踪"
+                android:text="@string/vs_section_tracking"
                 android:textColor="#8BE9FD"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -155,7 +156,7 @@
                 android:paddingBottom="4dp" />
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="卡尔曼滤波追踪（CV 模型）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_tracking" />
                 <Switch android:id="@+id/swTracking" style="@style/SettingsSwitch" />
             </LinearLayout>
 
@@ -163,7 +164,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="自动开火"
+                android:text="@string/vs_section_autofire"
                 android:textColor="#8BE9FD"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -171,7 +172,7 @@
                 android:paddingBottom="4dp" />
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="自动开火（弹道解算+摩擦轮速率）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_autofire" />
                 <Switch android:id="@+id/swAutoFire" style="@style/SettingsSwitch" />
             </LinearLayout>
 
@@ -179,7 +180,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="导航"
+                android:text="@string/vs_section_nav"
                 android:textColor="#8BE9FD"
                 android:textSize="14sp"
                 android:textStyle="bold"
@@ -187,7 +188,7 @@
                 android:paddingBottom="4dp" />
 
             <LinearLayout style="@style/SettingsRow">
-                <TextView style="@style/SettingsLabel" android:text="导航（占位：待机械组完成框架）" />
+                <TextView style="@style/SettingsLabel" android:text="@string/vs_nav" />
                 <Switch android:id="@+id/swNavigation" style="@style/SettingsSwitch" />
             </LinearLayout>
 
@@ -195,7 +196,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="说明：预处理与检测为本次更新核心；自动开火需接入红外雷达数据后生效；导航待机械组完成机器人框架后开工。"
+                android:text="@string/vs_note"
                 android:textColor="#6272A4"
                 android:textSize="11sp"
                 android:paddingTop="12dp" />

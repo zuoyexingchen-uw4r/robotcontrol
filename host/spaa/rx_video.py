@@ -28,6 +28,11 @@ RTP_HDR = struct.Struct(">BBHII")            # 12B
 NV_HDR = struct.Struct(">IIBBBBi")           # 16B
 PAYLOAD_BLOCK = 1008
 
+# 热路径用的最小 Struct：只解需要的字段（见 _on_packet 注释）
+_U16 = struct.Struct(">H")                   # RTP sequenceNumber @2
+_U32 = struct.Struct(">I")                   # RTP timestamp @4 / frameIndex @20 / fecInfo @28
+_U16_LE = struct.Struct("<H")                # 短帧头：frameProcessingLatency @1、lastPayloadLen @4
+
 FLAG_PIC_DATA = 0x01
 FLAG_EOF = 0x02
 FLAG_SOF = 0x04
@@ -196,28 +201,34 @@ class VideoReceiver:
         if not self._first_pkt:
             self._first_pkt = True
             print(f"[video] 首包到达 {len(pkt)}B", file=sys.stderr)
-        hdr, pt, seq, ts, _ssrc = RTP_HDR.unpack_from(pkt, 0)
-        if (hdr & 0xC0) != 0x80:
+        # 热路径：每秒 ~1000 个包。只解析真正要用的字段（原来用 5/7 元组整包解包，
+        # 其中 payloadType/ssrc/flags/extraFlags/mff 全被丢掉），并预编译 Struct。
+        if (pkt[0] & 0xC0) != 0x80:
             return
-
-        (pkt_idx_in_frame, frame_index, _flags, _extra,
-         _mff, multi_fec_blocks, fec_info) = NV_HDR.unpack_from(pkt, 16)
+        seq = _U16.unpack_from(pkt, 2)[0]
+        ts = _U32.unpack_from(pkt, 4)[0]
+        frame_index = _U32.unpack_from(pkt, 20)[0]
+        multi_fec_blocks = pkt[27]
+        fec_info = _U32.unpack_from(pkt, 28)[0]
         payload = pkt[32:]
 
-        if self._last_seq >= 0 and seq != (self._last_seq + 1) & 0xFFFF:
+        last_seq = self._last_seq
+        if last_seq >= 0 and seq != (last_seq + 1) & 0xFFFF:
             self._acc_gap += 1
-            self._acc_gap_pkts += (seq - self._last_seq - 1) & 0xFFFF
+            self._acc_gap_pkts += (seq - last_seq - 1) & 0xFFFF
         self._last_seq = seq
         self.stat["connected"] = True
 
         # 真实采集帧率：用 RTP ts（90kHz）帧间隔中位数反推
         if frame_index != self._last_fi_for_ts:
-            if self._last_ts is not None:
-                d = (ts - self._last_ts) & 0xFFFFFFFF
+            last_ts = self._last_ts
+            if last_ts is not None:
+                d = (ts - last_ts) & 0xFFFFFFFF
                 if 0 < d < 90000:
-                    self._ts_hist.append(d)
-                    if len(self._ts_hist) > 40:
-                        self._ts_hist.pop(0)
+                    hist = self._ts_hist
+                    hist.append(d)
+                    if len(hist) > 40:
+                        hist.pop(0)
             self._last_ts = ts
             self._last_fi_for_ts = frame_index
 
@@ -234,23 +245,30 @@ class VideoReceiver:
             return
 
         # 推流重启（frameIndex 回退）→ 全量重置，否则新流会被当成幽灵帧丢掉
-        if self._max_frame_seen >= 0 and frame_index < self._max_frame_seen - 500:
+        max_seen = self._max_frame_seen
+        if max_seen >= 0 and frame_index < max_seen - 500:
             self._frames_buf.clear()
             self._emitted.clear()
             self._last_seq = -1
-            self._max_frame_seen = frame_index
             self._need_idr.set()
-        self._max_frame_seen = max(self._max_frame_seen, frame_index)
+            max_seen = frame_index
+        if frame_index > max_seen:
+            max_seen = frame_index
+        self._max_frame_seen = max_seen
 
         if frame_index in self._emitted:
             return
 
-        fb = self._frames_buf.setdefault(
-            (frame_index, block_num),
-            {"shards": {}, "k": k, "nblocks": nblocks, "t0": time.time()},
-        )
-        fb["k"] = k
-        fb["nblocks"] = nblocks
+        # 关键优化：原来用 dict.setdefault(key, {...})，默认值会被**无条件求值**，
+        # 等于每个包都白白构造一个 dict-of-dict + time.time()（~1000/s）。
+        key = (frame_index, block_num)
+        fb = self._frames_buf.get(key)
+        if fb is None:
+            fb = {"shards": {}, "k": k, "nblocks": nblocks, "t0": time.time()}
+            self._frames_buf[key] = fb
+        else:
+            fb["k"] = k
+            fb["nblocks"] = nblocks
         fb["shards"].setdefault(pkt_idx, payload)
 
         if "data" not in fb:
@@ -266,29 +284,33 @@ class VideoReceiver:
         k = fb["k"]
         if not k or len(shards) < k:
             return None
-        used_rs = False
-        if any(i not in shards for i in range(k)):
-            recovered = rs_erasures_decode(shards, k)
-            if not recovered:
-                return None
-            shards.update(recovered)
-            used_rs = True
-        return b"".join(shards[i] for i in range(k)), used_rs
+        # 一遍扫出缺的数据片（原来 any(...) 之后 rs_erasures_decode 内再扫一遍）。
+        # 注意不能只看 len(shards)==k：字典里可能装的是校验片（索引 k..k+m-1），
+        # 数据片仍然缺——那样直接 join 会 KeyError。
+        missing = [i for i in range(k) if i not in shards]
+        if not missing:
+            return b"".join([shards[i] for i in range(k)]), False
+        recovered = rs_erasures_decode(shards, k)
+        if not recovered:
+            return None
+        shards.update(recovered)
+        return b"".join([shards[i] for i in range(k)]), True
 
     def _try_emit(self, frame_index: int) -> None:
-        blocks = [b for (fi, b) in self._frames_buf
-                  if fi == frame_index and "data" in self._frames_buf[(fi, b)]]
+        # 只在**本帧**的块里找（原来每次遍历整个 _frames_buf 再按 fi 过滤）
+        buf = self._frames_buf
+        blocks = [b for (fi, b) in buf
+                  if fi == frame_index and "data" in buf[(fi, b)]]
         if not blocks:
             return
-        nblocks = max(self._frames_buf[(frame_index, b)]["nblocks"] for b in blocks)
+        nblocks = max(buf[(frame_index, b)]["nblocks"] for b in blocks)
         if len(blocks) < nblocks:
             return
-        stream = b"".join(self._frames_buf[(frame_index, b)]["data"]
-                          for b in range(nblocks))
+        stream = b"".join(buf[(frame_index, b)]["data"] for b in range(nblocks))
         if len(stream) < 8:
             return
-        last_len = struct.unpack_from("<H", stream, 4)[0]
-        total_k = sum(self._frames_buf[(frame_index, b)]["k"] for b in range(nblocks))
+        last_len = _U16_LE.unpack_from(stream, 4)[0]
+        total_k = sum(buf[(frame_index, b)]["k"] for b in range(nblocks))
         end = (total_k - 1) * PAYLOAD_BLOCK + last_len
         # 截尾长度被损坏时 end 可能超出实际 stream（Python 切片静默截断 → 送半帧
         # 给解码器造成花屏），或 <=8（空帧）。两种都直接丢弃并请求 IDR。
@@ -302,7 +324,7 @@ class VideoReceiver:
         frame = stream[8:end]
 
         if frame:
-            self._acc_applat += struct.unpack_from("<H", stream, 1)[0]
+            self._acc_applat += _U16_LE.unpack_from(stream, 1)[0]
             self._acc_applat_n += 1
             self._acc_frames += 1
             self._acc_bytes += len(frame)

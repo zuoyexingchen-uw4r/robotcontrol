@@ -41,7 +41,9 @@ import threading
 import time
 
 from netstack.link import NetLink
-from netstack.proto import H_LIDAR, H_MCU_UP
+# CRC16 只有一份实现（netstack.proto，查表版）。这里原来是复制粘贴的逐位版本，
+# 两处一旦改动不同步，就会出现"上位机算的 CRC 和固件/Kotlin 不一致"的诡异问题。
+from netstack.proto import H_LIDAR, H_MCU_UP, crc16
 
 MASTER_FRAME_LEN = 39
 LIDAR_FRAME_LEN = 60
@@ -70,24 +72,21 @@ UP_FIELD_NAMES = [
 ]
 
 
-def crc16(data: bytes) -> int:
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
-    return crc & 0xFFFF
+# 预编译 Struct：主控帧/雷达帧每秒几十次解析，避免每次调用都解析格式串
+_U16_LE = struct.Struct("<H")
+_I16x16 = struct.Struct("<16h")
+_I16 = struct.Struct("<h")
 
 
 def parse_master(frame: bytes):
     if len(frame) != MASTER_FRAME_LEN or frame[:2] != MASTER_HDR:
         return None
-    if crc16(frame[2:37]) != struct.unpack_from("<H", frame, 37)[0]:
+    if crc16(frame, 2, 37) != _U16_LE.unpack_from(frame, 37)[0]:
         return None
     return (
         frame[2],
-        struct.unpack_from("<H", frame, 3)[0],
-        list(struct.unpack_from("<16h", frame, 5)),
+        _U16_LE.unpack_from(frame, 3)[0],
+        list(_I16x16.unpack_from(frame, 5)),
     )
 
 
@@ -118,10 +117,9 @@ def build_master_down(cmd: int, seq: int = 0,
     frame = bytearray(MASTER_FRAME_LEN)
     frame[0:2] = MASTER_HDR
     frame[2] = MASTER_DOWN_TYPE
-    struct.pack_into("<H", frame, 3, seq & 0xFFFF)
-    for i, v in enumerate(fields):
-        struct.pack_into("<h", frame, 5 + i * 2, max(-32768, min(32767, v)))
-    struct.pack_into("<H", frame, 37, crc16(bytes(frame[2:37])))
+    _U16_LE.pack_into(frame, 3, seq & 0xFFFF)
+    _I16x16.pack_into(frame, 5, *[max(-32768, min(32767, v)) for v in fields])
+    _U16_LE.pack_into(frame, 37, crc16(frame, 2, 37))
     return bytes(frame)
 
 
@@ -131,20 +129,20 @@ def parse_master_down(frame: bytes) -> tuple[int, int, list[int]] | None:
         return None
     if frame[2] != MASTER_DOWN_TYPE:
         return None
-    if crc16(frame[2:37]) != struct.unpack_from("<H", frame, 37)[0]:
+    if crc16(frame, 2, 37) != _U16_LE.unpack_from(frame, 37)[0]:
         return None
     return (
         frame[2],
-        struct.unpack_from("<H", frame, 3)[0],
-        list(struct.unpack_from("<16h", frame, 5)),
+        _U16_LE.unpack_from(frame, 3)[0],
+        list(_I16x16.unpack_from(frame, 5)),
     )
 
 
 def is_lidar_frame(frame: bytes) -> bool:
     if len(frame) != LIDAR_FRAME_LEN or frame[:2] != LIDAR_HDR:
         return False
-    start = struct.unpack_from("<H", frame, 6)[0]
-    end = struct.unpack_from("<H", frame, 56)[0]
+    start = _U16_LE.unpack_from(frame, 6)[0]
+    end = _U16_LE.unpack_from(frame, 56)[0]
     if start >= 36000 or end >= 36000:
         return False
     span = (end - start) % 36000
@@ -159,17 +157,18 @@ def parse_lidar(frame: bytes) -> list[tuple[float, int, int]]:
     """→ [(角度°, 距离 mm, 强度)]，角度以雷达自身 0° 为基准。"""
     if not is_lidar_frame(frame):
         return []
-    start = struct.unpack_from("<H", frame, 6)[0] / 100.0
-    end = struct.unpack_from("<H", frame, 56)[0] / 100.0
+    start = _U16_LE.unpack_from(frame, 6)[0] / 100.0
+    end = _U16_LE.unpack_from(frame, 56)[0] / 100.0
     diff = end - start
     if diff < 0:
         diff += 360.0
     pts = []
+    step = diff / 16.0
     for i in range(16):
         off = 8 + i * 3
-        dist = struct.unpack_from("<H", frame, off)[0]
+        dist = _U16_LE.unpack_from(frame, off)[0]
         inten = frame[off + 2]
-        ang = (start + i * (diff / 16.0)) % 360.0
+        ang = (start + i * step) % 360.0
         pts.append((ang, dist, inten))
     return pts
 
@@ -268,7 +267,7 @@ class AuxLink:
             with self._lock:
                 self.points = pts
                 self.points_t = time.time()
-                self.speed_rpm = struct.unpack_from("<H", slot, 4)[0]
+                self.speed_rpm = _U16_LE.unpack_from(slot, 4)[0]
                 self.lidar_frames += 1
             return
 

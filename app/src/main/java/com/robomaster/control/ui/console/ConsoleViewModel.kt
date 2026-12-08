@@ -142,6 +142,9 @@ data class ConsoleState(
  */
 class ConsoleViewModel(app: Application) : AndroidViewModel(app) {
 
+    // applicationContext 是进程级、不会泄漏 Activity；lint 的 StaticFieldLeak 对
+    // "ViewModel 里持有 Context 字段"一律报，这里显式说明并抑制。
+    @android.annotation.SuppressLint("StaticFieldLeak")
     private val ctx: Context = app.applicationContext
     private val settings = Settings.get(ctx)
     private val visionSettings = VisionSettings.get(ctx)

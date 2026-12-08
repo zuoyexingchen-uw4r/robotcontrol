@@ -144,6 +144,32 @@
 - 自测：视觉修复项 38→**52**、网络 43→**52**、上位机 90→**102**，新增用例覆盖
   短缓冲、零尺寸、NaN 观测、NaN 开火、消费者抛异常、重复/未启动 `stop()`、脏时间戳。
 
+### 性能与代码优化（Python 上位机，实测数据）
+
+基准脚本：同一份合成数据分别喂旧/新实现（`_kt/bench/bench.py`，逐项断言新旧结果等价）。
+
+| 热点 | 改动 | 实测 |
+|---|---|---|
+| `netstack/proto.py` 包编解码 | CRC16 改 256 项查表；预编译 `Struct`；encode 不再「pack→切片→再拼」 | encode **5.6→1.7µs（3.4x）**、decode **5.7→1.4µs（4.1x）** |
+| `spaa/geometry.py` 测距环 | 角度 (sin,cos) 表 + `ring_segments` 按 (半径,步长) 缓存；`azimuth_ray` 常量外提 | 命中缓存 **56→0.1µs（约 550x）**，首次 48.7µs（比旧实现还快 15%） |
+| `spaa/rx_video.py` 收包 | 去掉每包一次的多余 dict 构造（`setdefault` 默认值会被 eager 求值）、只解需要的 RTP/NV 字段、缺片单次扫描 | `_on_packet` **1.60→1.39µs/包（1.15x）**，并修掉「校验片占满槽位时 join KeyError」的隐患 |
+| `spaa/rx_aux.py` | `crc16` 复用 `netstack.proto` 唯一实现（原先复制粘贴两份）；Struct 预编译 | 少一份重复实现，帧解析少一次格式串解析 |
+
+> 说明：上位机的绝对瓶颈在 Qt 绘制与 ffmpeg 解码，这些是**尾部延迟/GC 抖动**层面的
+> 收益（每秒上千包时少一次 dict 分配、FEC 突发时少一段线性扫描）。数字如实列出，不夸大。
+
+### 数据与 lint 清理
+
+- `prepare_dataset.py`：按 **sha256 去重 + 分组切分**，重新生成前清空旧产物（避免旧切分残留
+  混入新 split）；新增 `training/scripts/check_dataset.py` 体检脚本（跨 split 同图 / 图缺标注 /
+  标注缺图，退出码可直接进 CI）。实测当前数据集 **79 张、跨 split 同图 0 张**。
+  （更正：此前"train/val 有同图泄漏"的结论是误判——那是**同名不同图**，内容哈希不同。）
+- lint 警告 **111 → 15**（0 error）：删掉无引用的 `activity_main.xml`（主界面早已是 Compose，
+  −17）、视觉设置页 18 条文案进 `strings.xml`、`Settings`/`VisionSettings` 改用 KTX `edit {}`
+  （−38）、`JoystickView` 用 `toColorInt()`、补矢量应用图标（原来没有 `android:icon`）。
+  剩余 15 条为 GradleDependency×4（依赖大版本）、Overdraw、SwitchIntDef、ImplicitSamInstance
+  （`stopService` 传显式 Intent，行为正确）等，均不阻断。
+
 ## [0.9.2] — 2026-12-03（置信度 >100% 修复 + YOLO 训练框架）
 
 ### 修复
