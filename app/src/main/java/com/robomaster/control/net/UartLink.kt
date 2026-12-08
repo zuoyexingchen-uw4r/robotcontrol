@@ -435,7 +435,13 @@ class UartLink(
         tcpOut = null
     }
 
-    private fun dispatch(buf: ByteArray, len: Int) {
+    /**
+     * 解一个网络包（可见性放宽到 internal 只为自测能直接喂包）。
+     *
+     * 任何解析/分发异常都在这里被吞掉并计入 [Stats.rxBad]，绝不能让收包线程退出：
+     * UDP 线程退出 = 整条非图传流静默失效；TCP 线程抛异常 = 断连重连风暴。
+     */
+    internal fun dispatch(buf: ByteArray, len: Int) {
         val p = Packet.decode(buf, len)
         if (p == null) {
             rxBad.incrementAndGet()
@@ -456,8 +462,11 @@ class UartLink(
 
         for (i in 0 until p.count) {
             val from = i * NetProto.SLOT
-            val slot = p.payload.copyOfRange(from, from + NetProto.SLOT)
-            route(slot)
+            if (from + NetProto.SLOT > p.payload.size) {   // 包长自检（防御性，decode 已校验）
+                rxBad.incrementAndGet()
+                return
+            }
+            route(p.payload.copyOfRange(from, from + NetProto.SLOT))
         }
     }
 
@@ -471,7 +480,11 @@ class UartLink(
             kaEcho.incrementAndGet()
             return
         }
-        onSlot?.invoke(slot)
+        // 下游消费者（LaserBridge 写串口 / 业务回调）抛异常时不能拖死收包线程：
+        // UDP 下会丢后续包，TCP 下会直接断连重连。隔离到 runCatching 并只记错误。
+        runCatching { onSlot?.invoke(slot) }.onFailure { e ->
+            lastError = "下行槽处理异常: ${e.message}"
+        }
     }
 
     private fun onLong(p: Packet) {

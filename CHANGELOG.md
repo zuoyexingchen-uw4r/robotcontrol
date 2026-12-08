@@ -124,6 +124,26 @@
 - release 签名按 v0.9.3 的闸门工作：没有 keystore/口令时只跳过签名，产出
   `app-release-unsigned.apk` 并打印 `[signing] 跳过 release 签名…`。
 
+### 健壮性加固（非法输入 / 脏数据 / 重复调用）
+
+- **视觉链路入口全部加尺寸校验**：切分辨率/旋转/重连瞬间可能拿到上一路的短缓冲，
+  原来第一个越界读就是 AIOOBE，会**打断整条视觉后台线程**（表现为"视觉再也不更新"）。
+  `VisionPipeline.process` / `detectHighland` / `detectBase` / `Components.label` /
+  `VNormalize.claheVCopy` 现在都在入口判定 `w>0 && h>0 && rgb.size >= w*h*3`，
+  不合法就按"本帧未处理/空结果"返回，`claheVCopy` 遇到短缓冲原样返回（不制造半黑图）。
+- **NaN 不再污染状态**：`TargetTrackRegistry.update` 遇到非有限观测按漏检处理并返回
+  null（一条 NaN 会让该路卡尔曼协方差永久 NaN，且不会自愈）；`VisionPipeline`
+  的 dt 计算也过滤非有限值；`FireController.compute` 对 NaN/Inf 距离或角度直接
+  判"拒绝击发"并把角度清零（否则 `serialize()` 会把 NaN 编成 0° 的合法指令发出去）。
+- **收包路径隔离**：`UartLink.dispatch` 增加槽长自检与 `runCatching` 包裹下游消费者
+  （写串口/业务回调抛异常时，UDP 会丢后续包、TCP 会断连重连）；任何解析异常只计
+  `rxBad`，不让收包线程退出。
+- 上位机：`AuxLink.send_uart` 吞掉链路层异常（返回 False + 记日志，不冒到 UI 动作）；
+  `VideoReceiver._ctrl_loop` 的 IDR 限流改成可被 `stop()` 打断的小步 sleep；
+  `HoldGate.press` 忽略 NaN/Inf/None 时间戳，时钟回退时进度夹到 0。
+- 自测：视觉修复项 38→**52**、网络 43→**52**、上位机 90→**102**，新增用例覆盖
+  短缓冲、零尺寸、NaN 观测、NaN 开火、消费者抛异常、重复/未启动 `stop()`、脏时间戳。
+
 ## [0.9.2] — 2026-12-03（置信度 >100% 修复 + YOLO 训练框架）
 
 ### 修复

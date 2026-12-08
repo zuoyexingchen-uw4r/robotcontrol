@@ -65,13 +65,22 @@ class TargetTrackRegistry(
      * 喂一条本帧观测：先按 [dtSec] 预测，再用观测校正。
      *
      * @param dtSec 距上一次**有效处理帧**的真实秒数（由调用方用 nanoTime 量得）
+     * @return 滤波后的状态；观测是非有限值（NaN/Inf）时按漏检处理并返回 null，
+     *   调用方据此跳过本帧的目标输出（绝不能把 0,0 当成真实位置画出去）
      */
     fun update(
         type: TargetDetector.Target.Type,
         mx: Double,
         my: Double,
         dtSec: Double
-    ): State {
+    ): State? {
+        // 防御：非有限观测（几何退化时可能出现 NaN）不能喂进卡尔曼——一条 NaN 观测会让
+        // 该路滤波器的协方差永久变成 NaN，之后所有 update 都失效且不会自愈。
+        // 按"这一帧没看到"处理，走 miss() 的漏检计数，超阈值后自动 reset。
+        if (!mx.isFinite() || !my.isFinite()) {
+            miss(type)
+            return null
+        }
         val kf = filterOf(type)
         kf.predict(dtSec)
         val accepted = kf.update(mx, my)

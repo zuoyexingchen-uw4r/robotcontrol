@@ -96,6 +96,12 @@ class VisionPipeline(private val settings: VisionSettings) {
      * @return 处理结果（节流帧返回 lastResult 的副本或空结果）
      */
     fun process(rgb: ByteArray, w: Int, h: Int): Result {
+        // 防御：帧尺寸非法或缓冲不够（切分辨率/重连瞬间会拿到上一路的短缓冲）时
+        // 直接按"本帧没处理"返回，不扣帧计数、不动 lastFrameNanos、不产生任何副作用。
+        // 否则后面的逐像素访问就是 AIOOBE，会把视觉后台线程整条打死。
+        if (w <= 0 || h <= 0 || rgb.size < w * h * 3) {
+            return (lastResult ?: Result()).copy(processed = false)
+        }
         frameCounter++
         val everyN = settings.detectEveryNFrames
         if (frameCounter % everyN != 0) {
@@ -218,7 +224,7 @@ class VisionPipeline(private val settings: VisionSettings) {
                     trackers.miss(type)
                     continue
                 }
-                val st = trackers.update(type, det.cx, det.cy, dtSec)
+                val st = trackers.update(type, det.cx, det.cy, dtSec) ?: continue
                 val cur = bestDet
                 if (cur == null || det.confidence > cur.confidence) {
                     bestDet = det
@@ -288,6 +294,9 @@ class VisionPipeline(private val settings: VisionSettings) {
         val prev = lastFrameNanos
         if (prev == 0L) return DEFAULT_DT_SEC
         val raw = (nowNanos - prev) / 1_000_000_000.0
+        // 非有限值（极端情况下 nanoTime 回绕/注入的脏数据）也退化成默认 dt，
+        // 不能把 NaN/Inf 传进卡尔曼——那会让协方差矩阵永久变成 NaN。
+        if (!raw.isFinite()) return DEFAULT_DT_SEC
         return raw.coerceIn(KalmanFilterCV.DT_MIN, KalmanFilterCV.DT_MAX)
     }
 

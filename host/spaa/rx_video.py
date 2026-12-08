@@ -527,8 +527,13 @@ class VideoReceiver:
             demand = self._need_idr.is_set()
             now = time.time()
             if now - last_kf < self.IDR_MIN_INTERVAL_S:
-                # 限流：IDR 太密会挤掉 P 帧预算，宁可合并这一次请求
-                time.sleep(max(0.0, self.IDR_MIN_INTERVAL_S - (now - last_kf)))
+                # 限流：IDR 太密会挤掉 P 帧预算，宁可合并这一次请求。
+                # 用可被 stop() 打断的小步 sleep：否则关窗口时最坏要等满 0.3s。
+                end = last_kf + self.IDR_MIN_INTERVAL_S
+                while self.running and time.time() < end:
+                    time.sleep(min(0.05, max(0.0, end - time.time())))
+                if not self.running:
+                    break
                 continue
             self._send_idr_request()
             self._need_idr.clear()

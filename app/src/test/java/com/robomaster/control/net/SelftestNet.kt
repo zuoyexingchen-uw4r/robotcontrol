@@ -27,6 +27,7 @@ object SelftestNet {
         framerTests()
         framerOverflowTests()
         uartLinkSeqTests()
+        uartLinkRobustnessTests()
         println("net selftest: $passed/${passed + failed}")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
@@ -236,5 +237,60 @@ object SelftestNet {
         val a = link.nextSeq()
         val b = link.nextSeq()
         check("并发取号-单线程连续", (b - a) and 0xFFFF == 1, "a=$a b=$b")
+    }
+
+    /**
+     * 收包路径的健壮性（2026-12 加固）。
+     *
+     * 两条底线：
+     * 1) 畸形/截断的包只能计入 rxBad，绝不能抛异常打断收包线程；
+     * 2) 下游消费者（写串口/业务回调）抛异常时必须被隔离，不能连累链路
+     *    （UDP 会丢后续包，TCP 会直接断连重连）。
+     */
+    private fun uartLinkRobustnessTests() {
+        val link = UartLink("127.0.0.1")
+
+        // 1) 截断包 / 垃圾字节
+        val before = link.snapshot().rxBad
+        check("收包-短包不抛",
+            runCatching { link.dispatch(ByteArray(8), 8) }.isSuccess)
+        check("收包-短包计入 rxBad", link.snapshot().rxBad > before,
+            "rxBad=${link.snapshot().rxBad}")
+        val junk = ByteArray(64) { (it * 31).toByte() }
+        check("收包-垃圾包不抛",
+            runCatching { link.dispatch(junk, junk.size) }.isSuccess)
+
+        // 2) 包里声明的槽数与负载不符 → decode 拒绝（不会越界 copyOfRange）
+        val slot = UartSlot.localOp(NetProto.OP_RESET_STATS)
+        val badPayload = ByteArray(NetProto.SLOT / 2)     // 半个槽
+        val badPkt = Packet(0, 1, 0, 0, 1, 0, badPayload).encode()
+        val bad1 = link.snapshot().rxBad
+        check("收包-槽数与负载不符被拒",
+            runCatching { link.dispatch(badPkt, badPkt.size) }.isSuccess &&
+                link.snapshot().rxBad > bad1, "rxBad=${link.snapshot().rxBad}")
+
+        // 3) 消费者抛异常：链路不能死，且错误被记录
+        var calls = 0
+        link.onSlot = { _ -> calls++; throw IllegalStateException("consumer boom") }
+        val goodPkt = Packet(0, 2, 0, 0, 1, 0, slot).encode()
+        val ok = runCatching { link.dispatch(goodPkt, goodPkt.size) }
+        check("收包-消费者抛异常不外泄", ok.isSuccess, "err=${ok.exceptionOrNull()?.message}")
+        check("收包-消费者确实被调用", calls == 1, "calls=$calls")
+        check("收包-消费者异常被记录", link.snapshot().lastError.contains("下行槽处理异常"),
+            "lastError=${link.snapshot().lastError}")
+        // 抛过一次之后还能继续收包
+        val rxBefore = link.snapshot().rxPackets
+        val pkt2 = Packet(0, 3, 0, 0, 1, 0, slot).encode()
+        check("收包-异常后仍可继续收包",
+            runCatching { link.dispatch(pkt2, pkt2.size) }.isSuccess &&
+                link.snapshot().rxPackets > rxBefore, "calls=$calls")
+
+        // 4) 长帧分片组被滥用也不应无限堆积（frags 上限 64）
+        for (i in 0 until 200) {
+            val frag = Packet(NetProto.F_LONG, 100 + i, i, 0, 2, 0, ByteArray(10)).encode()
+            runCatching { link.dispatch(frag, frag.size) }
+        }
+        check("收包-半截长帧不堆积", runCatching { link.dispatch(goodPkt, goodPkt.size) }.isSuccess)
+        link.onSlot = null
     }
 }

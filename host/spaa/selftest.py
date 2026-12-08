@@ -393,6 +393,44 @@ def test_hold_gate() -> None:
     # 没按过的动作永远不会到点
     check("未按过的动作不到点", gate.take_due(t + 100) == [])
 
+    # ── 健壮性：脏输入不能把门槛卡死 ──
+    bad = HoldGate({"restart_ms": 3000})
+    bad.press("restart", float("nan"))
+    check("长按-NaN 时间戳被忽略", not bad.is_pressed("restart"))
+    bad.press("restart", float("inf"))
+    check("长按-Inf 时间戳被忽略", not bad.is_pressed("restart"))
+    bad.press("restart", None)          # type: ignore[arg-type]
+    check("长按-None 时间戳被忽略", not bad.is_pressed("restart"))
+
+    # 系统时间被往回调：进度夹到 0，且不会误触发
+    skew = HoldGate({"restart_ms": 3000})
+    skew.press("restart", 1000.0)
+    check("长按-时钟回退进度不为负", skew.progress(900.0)["restart"] == 0.0,
+          str(skew.progress(900.0)))
+    check("长按-时钟回退不误触发", skew.take_due(900.0) == [])
+    check("长按-时钟恢复后仍按原时刻触发", skew.take_due(1003.0) == ["restart"])
+
+    # 发送通道异常（socket 已关等）必须被吞掉并记日志，不能冒到 UI
+    class _BoomNet:
+        settings = None
+
+        def send_uart(self, data):
+            raise RuntimeError("socket closed")
+
+    aux = AuxLink({})
+    aux.net = _BoomNet()
+    ok = True
+    try:
+        r = aux.send_restart()
+    except Exception as e:      # noqa: BLE001
+        ok = False
+        r = None
+        print("   send_restart 冒泡异常:", e)
+    check("下行-链路异常不外泄", ok and r is False, f"ret={r}")
+    check("下行-链路异常计入 failed", aux.down_failed == 1, f"{aux.down_failed}")
+    check("下行-链路异常有日志", any("UART 下发" in x for x in aux.recent_logs(4)),
+          str(aux.recent_logs(2)))
+
 
 # ═════════════════ 8. 图传停机 + 关键帧通道 ═════════════════
 
@@ -429,6 +467,26 @@ def test_video_stop() -> None:
     check("stop 关闭视频 socket", rx._sock is None)
     check("stop 关闭控制 socket", rx._ctrl_srv is None)
     check("stop 后线程已退出", rx._thread is None or not rx._thread.is_alive())
+
+    # 重复 stop / 从未 start 就 stop 都必须幂等（关窗口时可能被多处各喊一次）
+    try:
+        rx.stop()
+        idem = True
+    except Exception as e:      # noqa: BLE001
+        idem = False
+        print("   重复 stop 抛异常:", e)
+    check("stop 幂等（再调一次不抛）", idem)
+
+    rx2 = VideoReceiver(cfg, queue.Queue(maxsize=2))
+    t1 = time.time()
+    try:
+        rx2.stop()
+        ok2 = True
+    except Exception as e:      # noqa: BLE001
+        ok2 = False
+        print("   未启动 stop 抛异常:", e)
+    check("未启动就 stop 不抛异常", ok2)
+    check("未启动就 stop 立即返回", time.time() - t1 < 0.5, f"{time.time() - t1:.3f}s")
 
 
 def run() -> int:

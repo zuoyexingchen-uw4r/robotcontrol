@@ -91,6 +91,9 @@ object Components {
      * @return 连通域列表（按面积降序）
      */
     fun label(mask: ByteArray, w: Int, h: Int, minArea: Int = 20): List<Blob> {
+        // 防御：掩码长度不够时直接返回空表。调用方（检测器）在分辨率切换的瞬间
+        // 可能拿到上一路的短掩码；这里抛 AIOOBE 会把整条视觉后台线程打死。
+        if (w <= 0 || h <= 0 || mask.size < w * h) return emptyList()
         val visited = BooleanArray(w * h)
         val blobs = ArrayList<Blob>()
         val scratch = scratchFor(w * h * 2)   // 顺序像素缓冲（x,y 交替，可复用）

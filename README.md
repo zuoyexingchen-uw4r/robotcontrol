@@ -143,20 +143,20 @@ kotlinc $APP/preprocess/*.kt $APP/detect/*.kt $APP/solve/*.kt \
         $T/SelftestMath.kt -include-runtime -d st_math.jar
 java -jar st_math.jar                      # 期望 49/49
 
-# 4) 2026-12 视觉修复 38 项（变帧率 dt / 双目标隔离 / 45° 旋转测距 / 传递聚类 / 单次 CLAHE）
+# 4) 2026-12 视觉修复 52 项（变帧率 dt / 双目标隔离 / 45° 旋转测距 / 传递聚类 / 单次 CLAHE / 非法输入）
 kotlinc $APP/preprocess/*.kt $APP/detect/*.kt $APP/solve/Pinhole.kt \
         $APP/track/*.kt $APP/decide/*.kt $APP/nav/*.kt \
         $T/SelftestVisionFix.kt -include-runtime -d st_vision.jar
-java -jar st_vision.jar                    # 期望 38/38
+java -jar st_vision.jar                    # 期望 52/52
 
-# 5) 非图传流 + 环形缓冲溢出保护 + 并发取号 43 项
+# 5) 非图传流 + 环形缓冲溢出保护 + 并发取号 + 收包健壮性 52 项
 APP2=app/src/main/java/com/robomaster/control
 kotlinc $APP2/net/NetProto.kt $APP2/net/PacketCodec.kt $APP2/net/FecBlock.kt \
         $APP2/net/UartSlot.kt $APP2/net/UartSlotFramer.kt $APP2/net/UartLink.kt \
         $APP2/laser/LaserProtocol.kt $APP2/video/ReedSolomon.kt \
         app/src/test/java/com/robomaster/control/net/SelftestNet.kt \
         -include-runtime -d st_net.jar
-java -jar st_net.jar                       # 期望 43/43
+java -jar st_net.jar                       # 期望 52/52
 
 # 6) 激光 + 主控混合帧协议 16 项
 kotlinc $APP2/laser/LaserProtocol.kt $APP2/laser/LaserStreamFramer.kt \
@@ -167,7 +167,7 @@ java -jar st_laser.jar                     # 期望 16/16
 ```
 
 > 上位机 Python 侧（两种写法等价，两个包的 `__init__.py` 会把 `host/` 挂到 sys.path）：
-> 仓库根 `python -m host.netstack.selftest`（38 项）、`python -m host.spaa.selftest`（90 项）；
+> 仓库根 `python -m host.netstack.selftest`（38 项）、`python -m host.spaa.selftest`（102 项）；
 > 或 `cd host && python -m netstack.selftest` / `python -m spaa.selftest`。
 
 > Windows 控制台是 GBK：`java -jar xx.jar > out.txt 2>&1 && iconv -f GBK -t UTF-8 out.txt`

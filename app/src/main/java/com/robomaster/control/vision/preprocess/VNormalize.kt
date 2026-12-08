@@ -61,7 +61,9 @@ object VNormalize {
      */
     fun claheVInPlace(rgb: ByteArray, w: Int, h: Int) {
         val n = w * h
-        if (n <= 0) return
+        // 防御：尺寸非法或缓冲不够（换分辨率的瞬间可能拿到短缓冲）时直接跳过。
+        // 这里原本会在逐像素访问处抛 AIOOBE，把视觉后台线程整条打死。
+        if (n <= 0 || rgb.size < n * 3) return
         calls.incrementAndGet()
 
         // 块尺寸（含边缘不足一块的余量，按浮点块坐标处理）
@@ -172,11 +174,15 @@ object VNormalize {
     /**
      * 非就地版本（复用缓冲）：[reuse] 尺寸正好是 w*h*3 时直接写进去，避免每帧
      * 再分配一个 640×480×3 = 900KB 的数组（视觉管线单线程调用，可安全复用）。
+     *
+     * 尺寸不合法（w/h ≤ 0 或 rgb 比 w*h*3 短）时**原样返回 rgb**：宁可这一帧不归一化，
+     * 也不要交回一张尾部半黑的图给检测器（那会伪装成"暗光噪声"污染 HSV 结果）。
      */
     fun claheVCopy(rgb: ByteArray, w: Int, h: Int, reuse: ByteArray?): ByteArray {
         val need = w * h * 3
+        if (need <= 0 || rgb.size < need) return rgb
         val out = if (reuse != null && reuse.size == need) reuse else ByteArray(need)
-        System.arraycopy(rgb, 0, out, 0, min(need, min(rgb.size, out.size)))
+        System.arraycopy(rgb, 0, out, 0, need)
         claheVInPlace(out, w, h)
         return out
     }

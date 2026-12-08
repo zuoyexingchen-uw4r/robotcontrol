@@ -102,6 +102,16 @@ object TargetDetector {
     ): Boolean = normalizeV && highlandEnabled && baseEnabled
 
     /**
+     * 输入帧合法性：尺寸为正且 RGB 缓冲至少有 w*h*3 字节。
+     *
+     * 为什么要在检测器入口检查：视觉帧来自 Camera2 回调，切分辨率/旋转/断连重连的
+     * 瞬间可能拿到上一路的短缓冲。不检查的话第一个越界读就是 AIOOBE，会打断整条
+     * 视觉后台线程（之后表现为"视觉再也不更新"）。
+     */
+    private fun validFrame(rgb: ByteArray, w: Int, h: Int): Boolean =
+        w > 0 && h > 0 && rgb.size >= w * h * 3
+
+    /**
      * 高地靶检测：绿色面板 → 几何过滤 → 4 面板聚类。
      *
      * 判定：连通域为近似矩形（最小外接矩形矩形度 > 0.55），长边 >= 8px，
@@ -115,6 +125,7 @@ object TargetDetector {
         normalizeV: Boolean = true,
         panelMm: Double = cam.highlandPanelMm
     ): List<Target> {
+        if (!validFrame(rgb, w, h)) return emptyList()
         val img = if (normalizeV) VNormalize.claheVCopy(rgb, w, h) else rgb
         val mask = Hsv.greenMask(img, w, h)
         val cleaned = Morphology.open(mask, w, h)
@@ -214,6 +225,7 @@ object TargetDetector {
         normalizeV: Boolean = true,
         targetMm: Double = cam.baseTargetMm
     ): List<Target> {
+        if (!validFrame(rgb, w, h)) return emptyList()
         val img = if (normalizeV) VNormalize.claheVCopy(rgb, w, h) else rgb
         val mask = Hsv.redMask(img, w, h)
         // 圆目标用 开+闭：去噪同时合并断裂碎片、填补孔洞

@@ -1,5 +1,7 @@
 package com.robomaster.control.vision
 
+import com.robomaster.control.vision.decide.FireController
+import com.robomaster.control.vision.detect.Components
 import com.robomaster.control.vision.detect.TargetDetector
 import com.robomaster.control.vision.preprocess.VNormalize
 import com.robomaster.control.vision.solve.Pinhole
@@ -40,6 +42,7 @@ object SelftestVisionFix {
         clusterTests()
         rotatedRangeTests()
         claheTests()
+        robustnessTests()
         println("vision-fix selftest: $passed/${passed + failed}")
         if (failed > 0) kotlin.system.exitProcess(1)
     }
@@ -119,7 +122,7 @@ object SelftestVisionFix {
         repeat(3) { i -> reg.update(high, 100.0 + i, 100.0, 0.1) }
         check("双目标-高地靶 age 独立计数", reg.ageOf(high) == 3, "age=${reg.ageOf(high)}")
 
-        val st = reg.update(base, 300.0, 200.0, 0.1)
+        val st = reg.update(base, 300.0, 200.0, 0.1)!!
         check("双目标-切到基地靶 age 从 1 起", st.age == 1 && reg.ageOf(base) == 1,
             "age=${st.age}")
         check("双目标-切目标不污染另一类 age", reg.ageOf(high) == 3, "高地 age=${reg.ageOf(high)}")
@@ -140,7 +143,7 @@ object SelftestVisionFix {
         check("双目标-清算不影响另一路", reg.isTracking(base), "base tracking=${reg.isTracking(base)}")
 
         // 重新捕获：age 从 1 重新开始（不携带旧计数）
-        val again = reg.update(high, 120.0, 120.0, 0.1)
+        val again = reg.update(high, 120.0, 120.0, 0.1)!!
         check("双目标-重捕获 age 重置", again.age == 1, "age=${again.age}")
 
         reg.reset()
@@ -322,6 +325,90 @@ object SelftestVisionFix {
         val c2 = VNormalize.claheVCopy(img, W, H, small)
         check("CLAHE-缓冲尺寸不符则新分配", c2 !== small && c2.contentEquals(a),
             "size=${c2.size}")
+    }
+
+    // ═══════════ 6. 健壮性（非法输入 / NaN 污染）═══════════
+
+    /**
+     * 视觉链路最容易被打死的方式不是"算错"，而是**上游给了一个不合法的帧**：
+     * 切分辨率/旋转/重连的瞬间，回调里可能拿到上一路的短缓冲；几何退化时
+     * 也可能算出 NaN。这两类输入必须被挡在检测/滤波/决策的入口，不能抛异常，
+     * 更不能把 NaN 写进滤波器状态（一旦写进去，后续所有更新都失效且不会自愈）。
+     */
+    private fun robustnessTests() {
+        val short = ByteArray(16)      // 远小于 W*H*3
+
+        // 检测器：短缓冲 → 空结果，不抛异常
+        val highOk = runCatching {
+            TargetDetector.detectHighland(short, W, H, cam(), normalizeV = false)
+        }
+        check("健壮-高地靶短缓冲不抛", highOk.isSuccess && highOk.getOrThrow().isEmpty(),
+            "result=${highOk.getOrNull()?.size}")
+
+        val baseOk = runCatching {
+            TargetDetector.detectBase(short, W, H, cam(), normalizeV = false)
+        }
+        check("健壮-基地靶短缓冲不抛", baseOk.isSuccess && baseOk.getOrThrow().isEmpty(),
+            "result=${baseOk.getOrNull()?.size}")
+
+        // 尺寸非法（0/负）同样直接返回空
+        check("健壮-零尺寸帧返回空",
+            TargetDetector.detectHighland(ByteArray(0), 0, 0, cam()).isEmpty())
+
+        // 连通域：短掩码不再 AIOOBE
+        val lbl = runCatching { Components.label(short, W, H, minArea = 1) }
+        check("健壮-连通域短掩码返回空", lbl.isSuccess && lbl.getOrThrow().isEmpty(),
+            "result=${lbl.getOrNull()?.size}")
+
+        // CLAHE：短缓冲原样返回（不制造半黑图），且不越界
+        val same = VNormalize.claheVCopy(short, W, H, null)
+        check("健壮-CLAHE 短缓冲原样返回", same === short, "same=${same === short}")
+        check("健壮-CLAHE 零尺寸不崩",
+            runCatching { VNormalize.claheVCopy(ByteArray(0), 0, 0, null) }.isSuccess)
+
+        // 卡尔曼 / 追踪登记：NaN 观测 → 返回 null（按漏检处理），不污染滤波器
+        val reg = TargetTrackRegistry(missedResetFrames = 5)
+        val high = TargetDetector.Target.Type.HIGHLAND
+        reg.update(high, 100.0, 100.0, 0.1)
+        val nanState = reg.update(high, Double.NaN, 100.0, 0.1)
+        check("健壮-NaN 观测返回 null", nanState == null)
+        check("健壮-NaN 观测计入漏检", reg.missedFrames(high) == 1 && reg.ageOf(high) == 0,
+            "missed=${reg.missedFrames(high)} age=${reg.ageOf(high)}")
+        // 滤波器没被污染：下一次正常观测仍能拿到有限值
+        val recovered = reg.update(high, 110.0, 100.0, 0.1)
+        check("健壮-NaN 后仍能跟踪", recovered != null &&
+            recovered.cx.isFinite() && recovered.cy.isFinite(),
+            "cx=${recovered?.cx}")
+
+        // 开火决策：NaN 距离/角度 → 拒绝击发、角度清零、rpm 0
+        val nanCmd = FireController.compute(
+            distanceMm = Double.NaN, yawDeg = 0.0, pitchDeg = 0.0,
+            nowMs = 1_000, pixelSize = 30.0, pixelSigmaPx = 0.2
+        )
+        check("健壮-NaN 距离拒绝击发", !nanCmd.shouldFire && nanCmd.frictionWheelRpm == 0,
+            "reason=${nanCmd.reason}")
+        check("健壮-NaN 距离角度清零",
+            nanCmd.yawDeg == 0.0 && nanCmd.pitchDeg == 0.0 && nanCmd.pitchDeg.isFinite(),
+            "yaw=${nanCmd.yawDeg} pitch=${nanCmd.pitchDeg}")
+        val nanAng = FireController.compute(
+            distanceMm = 3000.0, yawDeg = Double.NaN, pitchDeg = 0.0,
+            nowMs = 2_000, pixelSize = 30.0, pixelSigmaPx = 0.2
+        )
+        check("健壮-NaN 角度拒绝击发", !nanAng.shouldFire && nanAng.pitchDeg.isFinite(),
+            "reason=${nanAng.reason}")
+        // 串口帧不能被 NaN 编成 0 度"合法"指令
+        val frame = FireController.serialize(nanCmd)
+        check("健壮-串口帧仍为 10B 且 fire=0",
+            frame.size == 10 && frame[8].toInt() == 0 && frame[0].toInt() == 0xFA.toByte().toInt(),
+            "len=${frame.size} fire=${frame[8]}")
+
+        // 正常输入不受影响（回归）
+        val ok = FireController.compute(
+            distanceMm = 3000.0, yawDeg = 0.2, pitchDeg = 0.2,
+            nowMs = 9_000_000, pixelSize = 30.0, pixelSigmaPx = 0.2
+        )
+        check("健壮-正常输入仍可击发", ok.shouldFire, "reason=${ok.reason}")
+        FireController.resetCooldown()
     }
 
     // ═══════════ 工具 ═══════════

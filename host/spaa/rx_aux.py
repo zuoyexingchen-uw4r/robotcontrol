@@ -301,8 +301,16 @@ class AuxLink:
     # ─────────── 下行：原始字节 / 主控指令帧 ───────────
 
     def send_uart(self, data: bytes) -> bool:
-        """任意原始字节写进手机侧 UART（`FA 5B` 槽，自动分片）。"""
-        ok = bool(self.net and self.net.send_uart(data))
+        """任意原始字节写进手机侧 UART（`FA 5B` 槽，自动分片）。
+
+        链路层抛异常（socket 已关、编码器已停止等）时返回 False 并记日志，
+        **不向上抛**：调用点都是 UI 动作，抛出去只会变成一个没人接的异常。
+        """
+        try:
+            ok = bool(self.net and self.net.send_uart(data))
+        except Exception as e:      # noqa: BLE001 - 链路层任何异常都不该冒到 UI
+            self._log(f"[aux] UART 下发异常：{e}")
+            return False
         if not ok:
             self._log("[aux] UART 下发失败（非图传链路未就绪）")
         return ok

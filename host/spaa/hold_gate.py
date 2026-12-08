@@ -43,8 +43,16 @@ class HoldGate:
 
     def press(self, act: str, now: float) -> None:
         """按下：开始计时（重复按下不重置，避免连点刷进度）。"""
+        # 非有限时间戳（系统时间被改/传入 None 转 float）直接忽略：宁可不响应，
+        # 也不要让 NaN 进 _pressed，否则该动作永远到不了点也永远清不掉。
+        try:
+            t = float(now)
+        except (TypeError, ValueError):
+            return
+        if t != t or t in (float("inf"), float("-inf")):   # NaN / ±Inf
+            return
         if act not in self._pressed:
-            self._pressed[act] = now
+            self._pressed[act] = t
             self._fired.discard(act)
 
     def release(self, act: str) -> None:
@@ -65,6 +73,7 @@ class HoldGate:
             if dur <= 0:
                 out[act] = 1.0
             else:
+                # 系统时间被往回调时 (now-t0) 为负 → 夹到 0，进度条不会倒着跑
                 out[act] = min(1.0, max(0.0, (now - t0) / dur))
         return out
 

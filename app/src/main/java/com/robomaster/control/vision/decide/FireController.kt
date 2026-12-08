@@ -84,6 +84,19 @@ object FireController {
         pixelSigmaPx: Double = 0.5,
         radarSigmaMm: Double = -1.0
     ): FireCommand {
+        // 防御：距离/角度出现 NaN/Inf 时直接判定"不可击发"，并且把角度清零。
+        // 不拦的话 NaN 会一路流进 rpm（NaN.toInt() = 0）与 reason 文本，
+        // 更糟的是 serialize() 会把 NaN 的 pitch 编成 0 并当成合法帧发出去。
+        if (!distanceMm.isFinite() || !yawDeg.isFinite() || !pitchDeg.isFinite() ||
+            !radarDistanceMm.isFinite()
+        ) {
+            return FireCommand(
+                yawDeg = 0.0, pitchDeg = 0.0, frictionWheelRpm = 0,
+                shouldFire = false,
+                reason = "输入非法（距离/角度非有限值），拒绝击发",
+                distSigmaMm = -1.0, radarWeight = 0.0
+            )
+        }
         // 视觉测距不确定度（§1.2 一阶传播）：σ_d = (d/p)·σ_p
         val visSigma = if (pixelSize > 0) {
             Pinhole.distanceSigma(distanceMm, pixelSize, pixelSigmaPx)
